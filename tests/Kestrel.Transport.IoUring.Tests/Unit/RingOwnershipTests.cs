@@ -37,7 +37,7 @@ public class RingOwnershipTests
     [MemberData(nameof(SingleIssuerVariants))]
     public async Task SingleIssuer_ServesTrafficAndShutsDownCleanly(int threadCount, bool deferTaskRun)
     {
-        if (!SupportsSingleIssuer) return;
+        if (!SupportsSingleIssuer || TestTransport.RingLane == "plain") return;
         if (deferTaskRun && TestTransport.RingLane == "sqpoll") return; // the kernel cannot combine them
 
         var factory = new IoUringTransportFactory(

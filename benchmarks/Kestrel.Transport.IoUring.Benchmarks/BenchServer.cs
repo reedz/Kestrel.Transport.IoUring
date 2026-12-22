@@ -80,6 +80,7 @@ public static class BenchServer
             case "inline": options.UnsafeInlineScheduling = true; break;
             case "threadpool": options.UnsafeInlineScheduling = false; break;
             case "defer": options.EnableSingleIssuer = options.EnableDeferTaskRun = true; break;
+            case "plain": options.EnableSingleIssuer = options.EnableDeferTaskRun = false; break;
             case "files": options.EnableRegisteredFiles = true; break;
             case "sqpoll": options.EnableSqPoll = true; break;
             case var _ when variant.StartsWith("rings", StringComparison.Ordinal): options.ThreadCount = int.Parse(variant[5..]); break;

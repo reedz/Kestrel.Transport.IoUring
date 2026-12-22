@@ -63,7 +63,7 @@ public class TestLaneGuardTests
         {
             bool active = lane switch
             {
-                "defer" => (ring.SetupFlags & IoUringConstants.IORING_SETUP_DEFER_TASKRUN) != 0,
+                "plain" => ring.SetupFlags == 0,
                 "files" => ring.HasRegisteredFiles,
                 "sqpoll" => (ring.SetupFlags & IoUringConstants.IORING_SETUP_SQPOLL) != 0,
                 _ => throw new InvalidOperationException($"Unknown lane '{lane}'."),

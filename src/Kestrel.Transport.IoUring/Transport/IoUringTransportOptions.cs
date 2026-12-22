@@ -113,33 +113,25 @@ public sealed class IoUringTransportOptions
     public bool EnableSqPoll { get; set; }
 
     /// <summary>
-    /// Enable IORING_SETUP_COOP_TASKRUN (kernel 5.19+). Defers task-work to the next
-    /// io_uring_enter from the issuer thread, eliminating IPI wakeups for completions.
-    /// <para>
-    /// WARNING: this defers task-work for cross-thread completions too — incompatible with
-    /// our eventfd-based cross-thread wakeup pattern (the eventfd completion stays as task
-    /// work and never wakes a blocked issuer). Defaults to <c>false</c>; opt in only after
-    /// switching to MSG_RING-based wakeups.
-    /// </para>
+    /// IORING_SETUP_COOP_TASKRUN (Linux 5.19+): the kernel finishes requests when the IO thread enters it anyway instead of
+    /// interrupting that thread. <see cref="EnableDeferTaskRun"/> goes further, so this only matters without it. Ignored with
+    /// <see cref="EnableSqPoll"/>.
     /// </summary>
-    public bool EnableCoopTaskRun { get; set; } = false;
+    public bool EnableCoopTaskRun { get; set; }
 
     /// <summary>
-    /// Enable IORING_SETUP_SINGLE_ISSUER (kernel 6.0+). Asserts a single submitter, allowing kernel-side
-    /// optimisations, and is required for DEFER_TASKRUN. The ring is created disabled and enabled by its IO loop
-    /// thread, which makes that thread the issuer. Defaults to <c>false</c>; falls back automatically on older
-    /// kernels (check <see cref="IoUringTransportFactory.Bindings"/> for the flags actually accepted).
+    /// IORING_SETUP_SINGLE_ISSUER (Linux 6.0+): only the ring's IO thread submits requests, which spares the kernel some work and is
+    /// required for <see cref="EnableDeferTaskRun"/>. On by default; older kernels run without it. The flags in use are in
+    /// <see cref="IoUringTransportFactory.Bindings"/>.
     /// </summary>
-    public bool EnableSingleIssuer { get; set; } = false;
+    public bool EnableSingleIssuer { get; set; } = true;
 
     /// <summary>
-    /// Enable IORING_SETUP_DEFER_TASKRUN (kernel 6.1+). All task-work is deferred until the
-    /// issuer thread re-enters io_uring; biggest reduction in scheduling overhead.
-    /// Requires SINGLE_ISSUER. Defaults to <c>false</c> — DEFER_TASKRUN can interact poorly
-    /// with cross-thread eventfd wakeups in some scenarios; opt in explicitly after validating.
-    /// (Auto-fallback on older kernels if enabled.)
+    /// IORING_SETUP_DEFER_TASKRUN (Linux 6.1+): the kernel finishes requests in batches, when the IO thread asks for completions.
+    /// On by default, because it was faster for every kind of request that was measured (2-5%); older kernels run without it.
+    /// Needs <see cref="EnableSingleIssuer"/>. Ignored with <see cref="EnableSqPoll"/>.
     /// </summary>
-    public bool EnableDeferTaskRun { get; set; } = false;
+    public bool EnableDeferTaskRun { get; set; } = true;
 
     /// <summary>
     /// Enable provided buffer rings for multishot recv. Eliminates per-recv memory pinning

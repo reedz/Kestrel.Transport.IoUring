@@ -92,7 +92,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ring: [defer, files, sqpoll]
+        ring: [plain, files, sqpoll]
     env:
       TEST_IOURING_RING: ${{ matrix.ring }}
       TEST_REQUIRE_NATIVE_IOURING: 1

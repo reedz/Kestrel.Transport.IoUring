@@ -171,7 +171,7 @@ dotnet run -c Release -f net11.0 --project benchmarks/Kestrel.Transport.IoUring.
   compare --arms sockets,iouring --pairs 12 --server-cpus 0-3 --client-cpus 8-15 --client-threads 8
 ```
 
-* An arm is `sockets` or `iouring`, optionally with variants: `iouring+inline+defer+rings4`. The baseline comes first. `iouring@directory`
+* An arm is `sockets` or `iouring`, optionally with variants: `iouring+inline+plain+rings4`. The baseline comes first. `iouring@directory`
   runs the server from another build of the benchmarks, to compare two versions of the library.
 * One pair is both arms back to back in random order. Every sample gets a fresh server process, pinned before it starts, that
   reports which transport, how many rings and which kernel flags it really uses; a mismatch fails the sample.

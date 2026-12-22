@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using FluentAssertions;
+using Kestrel.Transport.IoUring.Native;
 using Kestrel.Transport.IoUring.Transport;
 using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -138,6 +139,8 @@ public class TransportActivationTests
         binding.RingCount.Should().Be(
             IoUringTransportOptions.GetAutomaticThreadCount(Environment.ProcessorCount, 16384), "the ring count is automatic by default");
         binding.FallbackReason.Should().BeNull();
+        if (TestTransport.RingLane == null && IoUringKernelFeatures.CurrentKernel() >= new Version(6, 1))
+            (binding.SetupFlags & IoUringConstants.IORING_SETUP_DEFER_TASKRUN).Should().NotBe(0, "it is on by default where the kernel has it");
         ((IPEndPoint)binding.EndPoint).Port.Should().BeGreaterThan(0, "the bound port must be reported, not the requested port 0");
     }
 

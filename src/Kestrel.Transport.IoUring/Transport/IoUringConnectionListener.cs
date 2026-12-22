@@ -394,7 +394,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         if (_options.EnableSingleIssuer &&
             (_ring.SetupFlags & IoUringConstants.IORING_SETUP_SINGLE_ISSUER) == 0)
         {
-            _logger.LogInformation("IORING_SETUP_SINGLE_ISSUER is not supported by this kernel; continuing without it.");
+            _logger.LogDebug("IORING_SETUP_SINGLE_ISSUER is not supported by this kernel; continuing without it.");
         }
         _pipeScheduler = new IoUringPipeScheduler(WakeIoLoop);
 
