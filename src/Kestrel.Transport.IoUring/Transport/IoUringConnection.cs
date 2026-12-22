@@ -948,6 +948,12 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
                     {
                         sent += count;
                     }
+                    else if (count == -IoUringConstants.ECANCELED && _sendOnWorker && !IsShutDown)
+                    {
+                        // Nobody cancelled it: no worker could be started, and nothing was sent.
+                        if (_ring.GiveUpWorkers())
+                            _logger.LogWarning("The kernel could not start a worker thread for io_uring (is the number of threads limited?). Large responses are sent without from now on.");
+                    }
                     else if (count is not (-IoUringConstants.EINTR or -IoUringConstants.EAGAIN))
                     {
                         sendError = ToException(count == 0 ? IoUringConstants.EPIPE : -count);

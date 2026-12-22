@@ -196,6 +196,40 @@ public class ReceiveBackpressureTests
     }
 
     [Fact]
+    public async Task SendForWhichNoWorkerCouldBeStarted_IsSentByTheRing()
+    {
+        if (!Ring.IsSupported) return;
+        using var ring = new Ring(8, Native.IoUringConstants.IORING_SETUP_SINGLE_ISSUER | Native.IoUringConstants.IORING_SETUP_DEFER_TASKRUN);
+        ring.EnableWorkers(sendThreshold: 0);
+        if (!ring.HasWorkers) return;
+        var scheduler = new IoUringPipeScheduler(static () => { });
+        var connection = CreateConnection(ring, scheduler: scheduler);
+        try
+        {
+            connection.StartSendLoop();
+            await connection.Transport.Output.WriteAsync(new byte[100]);
+            scheduler.DrainWorkItems();
+            ring.WorkerSendsForTests.Should().Be(1);
+
+            connection.CompleteSend(-Native.IoUringConstants.ECANCELED); // what the kernel reports if it is out of threads
+            scheduler.DrainWorkItems();
+
+            connection.HasSendInFlight.Should().BeTrue();
+            connection.SendNeedsDescriptor.Should().BeFalse("the ring sends it itself");
+            ring.HasWorkers.Should().BeFalse();
+            ring.WorkerSendsForTests.Should().Be(1);
+
+            connection.CompleteSend(100);
+            scheduler.DrainWorkItems();
+            connection.SendLoopCompleted.Should().BeFalse("the connection goes on");
+        }
+        finally
+        {
+            connection.ForceCleanupAfterRingClosed();
+        }
+    }
+
+    [Fact]
     public void ProcessBudget_IsSharedByConnections_AndReturnedWhenTheirDataIsDropped()
     {
         if (!Ring.IsSupported) return;

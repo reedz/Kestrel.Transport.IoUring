@@ -411,7 +411,7 @@ public sealed class Ring : IDisposable
     // 1 MB, large responses were 9% faster at full load, but one run in eight still had a stall of 0.1 s.
     internal const int DefaultWorkerSendThreshold = 512 * 1024;
     private const int SmallSend = 16 * 1024; // cheaper than handing it over
-    private const int MaxWorkers = 8;
+    private const int MaxWorkers = 4; // of each ring
     private int _workerSendThreshold;
     private long _stagedSendBytes;
 
@@ -426,13 +426,24 @@ public sealed class Ring : IDisposable
     /// </summary>
     internal unsafe void EnableWorkers(int sendThreshold)
     {
-        if (!RequiresGetEventsToDrain)
-            return; // before Linux 6.1
+        // Before Linux 6.1; and nobody could help on a single processor.
+        if (!RequiresGetEventsToDrain || Environment.ProcessorCount == 1 && sendThreshold != 0)
+            return;
 
-        uint limit = (uint)Math.Clamp(Environment.ProcessorCount, 2, MaxWorkers);
-        uint* limits = stackalloc uint[2] { limit, limit }; // for files, and for everything else
+        uint* limits = stackalloc uint[2] { 1, (uint)Math.Min(Environment.ProcessorCount, MaxWorkers) }; // for files, and for everything else
         HasWorkers = IoUringNative.IoUringRegister(_ringFd, IoUringConstants.IORING_REGISTER_IOWQ_MAX_WORKERS, (nint)limits, 2) >= 0;
         _workerSendThreshold = sendThreshold;
+    }
+
+    /// <summary>
+    /// Owner thread. The kernel could not start a worker, for example because the container may not have more threads, and has given up a
+    /// send for that. True the first time.
+    /// </summary>
+    internal bool GiveUpWorkers()
+    {
+        bool had = HasWorkers;
+        HasWorkers = false;
+        return had;
     }
 
     /// <summary>Owner thread, for each send it prepares: whether this one should be left to a worker thread.</summary>
@@ -578,7 +589,6 @@ public sealed class Ring : IDisposable
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         uint flushed;
         lock (SubmitLock) { flushed = _sq.Flush(); }
-        _stagedSendBytes = 0;
         uint flags = NeedsGetEvents ? IoUringConstants.IORING_ENTER_GETEVENTS : 0u;
         if (NeedsSqPollWakeup())
             flags |= IoUringConstants.IORING_ENTER_SQ_WAKEUP;
@@ -599,7 +609,6 @@ public sealed class Ring : IDisposable
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         uint flushed;
         lock (SubmitLock) { flushed = _sq.Flush(); }
-        _stagedSendBytes = 0;
         uint flags = minComplete > 0 || NeedsGetEvents
             ? IoUringConstants.IORING_ENTER_GETEVENTS
             : 0u;
@@ -655,6 +664,8 @@ public sealed class Ring : IDisposable
             }
             throw new InvalidOperationException($"io_uring_enter failed with errno {err}");
         }
+        if (ret >= toSubmit)
+            _stagedSendBytes = 0;
         return ret;
     }
 
