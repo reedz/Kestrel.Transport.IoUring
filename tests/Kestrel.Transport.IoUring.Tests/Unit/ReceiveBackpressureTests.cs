@@ -59,6 +59,32 @@ public class ReceiveBackpressureTests
     }
 
     [Fact]
+    public void DataThatArrivedTogether_WakesTheApplicationOnce_ButNotForMoreThan64KB()
+    {
+        if (!Ring.IsSupported) return;
+        using var ring = new Ring(64);
+        var connection = CreateConnection(ring);
+        PipeReader input = connection.Transport.Input;
+        var chunk = new byte[ReceiveBufferSize];
+
+        connection.OnReceived(chunk, moreFollows: true).Should().Be(IoUringConnection.RecvOutcome.Continue);
+        connection.OnReceived(chunk, moreFollows: true);
+        input.TryRead(out _).Should().BeFalse("more is on its way");
+        connection.OnReceived(chunk);
+        input.TryRead(out ReadResult result).Should().BeTrue();
+        result.Buffer.Length.Should().Be(3 * chunk.Length);
+        input.AdvanceTo(result.Buffer.End);
+
+        for (int received = 0; received < 64 * 1024; received += chunk.Length)
+        {
+            input.TryRead(out _).Should().BeFalse();
+            connection.OnReceived(chunk, moreFollows: true);
+        }
+        input.TryRead(out result).Should().BeTrue();
+        result.Buffer.Length.Should().Be(64 * 1024);
+    }
+
+    [Fact]
     public void CompletionsPostedBeforeTheCancelTakesEffect_AreQueuedNotAborted()
     {
         if (!Ring.IsSupported) return;

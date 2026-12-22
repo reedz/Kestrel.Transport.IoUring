@@ -663,6 +663,9 @@ public sealed class Ring : IDisposable
 
     internal bool TryPeekCompletion(out IoUringCqe cqe) => _cq.TryPeekCompletion(out cqe);
 
+    /// <inheritdoc cref="CompletionQueue.NextHasDataFor"/>
+    internal bool NextCompletionHasDataFor(ulong userData) => _cq.NextHasDataFor(userData);
+
     /// <summary>Advances the completion queue head past the last peeked entry.</summary>
     public void AdvanceCompletion()
     {

@@ -44,6 +44,17 @@ internal sealed unsafe class CompletionQueue
         return true;
     }
 
+    /// <summary>True if the entry behind the head carries more data of the same multishot receive.</summary>
+    public bool NextHasDataFor(ulong userData)
+    {
+        uint next = *_head + 1;
+        if ((int)(Volatile.Read(ref *_tail) - next) <= 0)
+            return false;
+
+        IoUringCqe* cqe = &_cqes[next & *_ringMask];
+        return cqe->UserData == userData && cqe->Res > 0 && (cqe->Flags & IoUringConstants.IORING_CQE_F_BUFFER) != 0;
+    }
+
     /// <summary>
     /// Consumes the entry at the head. Returns true when it was the request's last completion
     /// (<c>IORING_CQE_F_MORE</c> clear): the kernel holds nothing of that request any more.

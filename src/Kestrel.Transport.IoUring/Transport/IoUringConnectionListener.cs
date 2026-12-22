@@ -1559,7 +1559,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         switch (opType)
         {
             case IoUringConnection.OpType.Recv:
-                HandleRecv(conn, cqe.Res, cqe.Flags);
+                HandleRecv(conn, cqe);
                 break;
             case IoUringConnection.OpType.Send:
                 conn.CompleteSend(cqe.Res);
@@ -1955,8 +1955,10 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         SubmitAccept();
     }
 
-    private void HandleRecv(IoUringConnection conn, int result, uint cqeFlags)
+    private void HandleRecv(IoUringConnection conn, in IoUringCqe cqe)
     {
+        int result = cqe.Res;
+        uint cqeFlags = cqe.Flags;
         bool more = (cqeFlags & IoUringConstants.IORING_CQE_F_MORE) != 0;
         bool hasBuffer = (cqeFlags & IoUringConstants.IORING_CQE_F_BUFFER) != 0;
         if (!more)
@@ -1979,7 +1981,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             Volatile.Write(ref _recvRetryNotBeforeTimestamp, 0);
             try
             {
-                outcome = conn.OnReceived(_bufferRing!.GetBuffer(bufferId)[..result]);
+                outcome = conn.OnReceived(
+                    _bufferRing!.GetBuffer(bufferId)[..result],
+                    moreFollows: more && _ring.NextCompletionHasDataFor(cqe.UserData));
             }
             finally
             {

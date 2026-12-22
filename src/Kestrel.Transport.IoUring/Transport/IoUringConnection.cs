@@ -426,12 +426,15 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     /// <summary>Data of a single-shot receive.</summary>
     internal RecvOutcome OnReceived(int length) => OnReceived(_pinnedRecvBuf.AsSpan(0, length));
 
-    /// <summary>Copies received data into the input pipe, or queues it while the pipe is paused.</summary>
-    internal RecvOutcome OnReceived(ReadOnlySpan<byte> data)
+    /// <summary>
+    /// Copies received data into the input pipe, or queues it while the pipe is paused. If <paramref name="moreFollows"/>, the next
+    /// completion the loop handles has more, and the application is woken for all of it at once.
+    /// </summary>
+    internal RecvOutcome OnReceived(ReadOnlySpan<byte> data, bool moreFollows = false)
     {
         if (ReceiveEnded || _receiveStopping)
             return RecvOutcome.Ended;
-        return RecvRearmPending ? QueueBehindFlush(data) : WriteAndFlush(data);
+        return RecvRearmPending ? QueueBehindFlush(data) : WriteAndFlush(data, moreFollows);
     }
 
     private RecvOutcome QueueBehindFlush(ReadOnlySpan<byte> data)
@@ -461,7 +464,11 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         return RecvOutcome.Deferred;
     }
 
-    private RecvOutcome WriteAndFlush(ReadOnlySpan<byte> data)
+    // Written to the input pipe, but not flushed yet.
+    private int _unflushedBytes;
+    private const int MaxUnflushedBytes = 64 * 1024;
+
+    private RecvOutcome WriteAndFlush(ReadOnlySpan<byte> data, bool moreFollows = false)
     {
         // The application may have aborted in response to the data before this.
         if (IsShutDown)
@@ -473,6 +480,11 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
             // Write fills one pool block after another. Asking for a span of the whole length would bypass the pool when
             // the receive buffer is larger than its blocks.
             _inputPipe.Writer.Write(data);
+            _unflushedBytes += data.Length;
+            if (moreFollows && _unflushedBytes < MaxUnflushedBytes)
+                return RecvOutcome.Continue;
+
+            _unflushedBytes = 0;
             flush = _inputPipe.Writer.FlushAsync();
             if (flush.IsCompleted)
             {
