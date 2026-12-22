@@ -129,9 +129,9 @@ public static class Soak
             // The last one has to stop properly as well.
             if (server is { } last)
             {
-                server = null;
                 using (Process kill = Process.Start("kill", ["-TERM", $"{last.Process.Id}"]))
                     await kill.WaitForExitAsync();
+                server = null;
                 await last.EndAsync(s_patience, "the server did not stop within 60 s");
             }
         }

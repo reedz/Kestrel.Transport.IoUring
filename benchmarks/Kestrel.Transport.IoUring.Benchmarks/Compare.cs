@@ -109,8 +109,9 @@ public static partial class Compare
             double Client(string arm) => samples.Where(s => s.Arm == arm).Max(s => s.ClientCores) / Math.Min(clientThreads, CountCpus(clientCpus));
             double client = Math.Max(Client(arms[0]), Client(arms[1]));
             // An arm whose client is the bottleneck is faster than it looks. For the second arm that does not matter if it wins anyway.
-            bool clientLimited = Client(arms[0]) > 0.95 || Client(arms[1]) > 0.95 && estimate.Lower < 1;
-            string verdict = estimate.Upper < NonInferior ? "SLOWER" : clientLimited ? "inconclusive"
+            // For the first arm it does not matter if the second one loses anyway.
+            bool clientLimited = Client(arms[0]) > 0.95 && estimate.Upper >= NonInferior || Client(arms[1]) > 0.95 && estimate.Lower < 1;
+            string verdict = clientLimited ? "inconclusive" : estimate.Upper < NonInferior ? "SLOWER"
                 : estimate.Lower >= 1 ? "faster" : estimate.Lower >= NonInferior ? "not slower" : "inconclusive";
             allPass &= estimate.Lower >= NonInferior && !clientLimited;
             anyFail |= verdict == "SLOWER";
