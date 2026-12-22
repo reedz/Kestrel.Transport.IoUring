@@ -83,6 +83,13 @@ probe showed it; otherwise it was established by independent source reviews.
 
 ## Performance
 
+* **Few connections on several processors:** with 16 connections that send small requests as fast as they can, on 4 processors,
+  SocketTransport answers about a fifth more of them. Every request passes from the ring's thread to the application's and back, and with
+  so few there is little to handle in batches. At the same request rate, the 99th percentile of the latency is lower with io_uring. On one
+  processor, and with 64 connections or more, io_uring is ahead.
+* **Large responses at high load:** a ring sends on one thread, and that is work for a whole processor at about 20 Gbit/s. What exceeds a
+  limit per pass is left to worker threads of the kernel (Linux 6.1 and later; they are called `iou-wrk`, at most 8 per ring). Without
+  them, a ring that fell behind needed up to half a second to catch up.
 * **4,000 connections on one ring, on the 2 vCPU VM:** about 1 run in 10 of 30 s had requests waiting over 2 s. The cause was never
   found. On a machine where server and load generator have their own cores it did not happen: 64 runs of the current code and 32 of
   the one the problem was seen with had no error, and no request took longer than 0.21 s.

@@ -211,12 +211,8 @@ public class MultiRingPortSharingTests
                 await ring.IoLoopStopped.WaitAsync(Limit);
             (await listener.AcceptAsync().AsTask().WaitAsync(Limit)).Should().BeNull();
 
-            using var late = new TcpClient();
-            Func<Task> connect = () => late.ConnectAsync(endPoint);
-            (await connect.Should().ThrowAsync<SocketException>())
-                .Which.SocketErrorCode.Should().Be(
-                    SocketError.ConnectionRefused,
-                    "no ring accepts any more, so clients must not queue up on the socket");
+            // The socket stops right after the last ring has reported its end.
+            await Conformance.TransportHarness.WaitUntilAsync(() => IsRefused(endPoint), "clients are refused, and do not queue up on the socket");
         }
         finally
         {
@@ -645,6 +641,20 @@ public class MultiRingPortSharingTests
             Options.Create(TestTransport.Apply(options)),
             Options.Create(new SocketTransportOptions()),
             NullLoggerFactory.Instance);
+    }
+
+    internal static bool IsRefused(IPEndPoint endPoint)
+    {
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        try
+        {
+            client.Connect(endPoint);
+            return false;
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionRefused or SocketError.ConnectionReset)
+        {
+            return ex.SocketErrorCode == SocketError.ConnectionRefused;
+        }
     }
 
     private static IoUringConnectionListener[] Workers(IoUringMultiListener listener) =>

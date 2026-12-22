@@ -234,12 +234,8 @@ public class TransportActivationTests
         ring.WakeIoLoopForTests();
 
         (await listener.AcceptAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10))).Should().BeNull();
-        await Conformance.TransportHarness.WaitUntilAsync(() =>
-        {
-            using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-            try { client.Connect(IPAddress.Loopback, ((IPEndPoint)listener.EndPoint).Port); return false; }
-            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionRefused) { return true; }
-        }, "new clients are refused");
+        var endPoint = new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)listener.EndPoint).Port);
+        await Conformance.TransportHarness.WaitUntilAsync(() => MultiRingPortSharingTests.IsRefused(endPoint), "new clients are refused");
     }
 
     [Fact]

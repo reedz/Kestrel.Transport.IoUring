@@ -834,6 +834,13 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     /// <summary>Tracks whether a SEND SQE is currently in-flight for this connection.</summary>
     internal bool HasSendInFlight { get; private set; }
 
+    /// <summary>
+    /// True while a worker thread of the kernel may not have looked up the descriptor yet, which it does only when it gets to the send. The
+    /// descriptor's number must not be used for anything else until then.
+    /// </summary>
+    internal bool SendNeedsDescriptor => HasSendInFlight && _sendOnWorker;
+    private bool _sendOnWorker;
+
     /// <summary>True after the output-pipe send loop has stopped and cannot submit more sends.</summary>
     internal bool SendLoopCompleted { get; private set; } = true;
 
@@ -927,7 +934,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
                     // Pinning may take a moment.
                     if (IsShutDown)
                         break;
-                    while (!(gather ? TrySubmitPreparedSendMsg() : TrySubmitPreparedSend(length)) && !IsShutDown)
+                    while (!(gather ? TrySubmitPreparedSendMsg(length) : TrySubmitPreparedSend(length)) && !IsShutDown)
                     {
                         await WaitForSqSpace().ConfigureAwait(false);
                         if (IsShutDown)
@@ -1050,7 +1057,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         return !IsShutDown && _ring.TryGetSqe(out sqe);
     }
 
-    private unsafe bool TrySubmitPreparedSendMsg()
+    private unsafe bool TrySubmitPreparedSendMsg(int length)
     {
         if (!TryGetSendSqe(out IoUringSqe* sqe))
             return false;
@@ -1062,6 +1069,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         sqe->OpFlags = IoUringConstants.MSG_NOSIGNAL;
         sqe->IoPrio = 0;
         sqe->UserData = EncodeUserData(_connectionId, WireGeneration, OpType.Send);
+        _sendOnWorker = _ring.LeaveSendToWorker(length);
+        if (_sendOnWorker)
+            sqe->Flags |= IoUringConstants.IOSQE_ASYNC;
         HasSendInFlight = true;
         return true;
     }
@@ -1078,6 +1088,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         sqe->OpFlags = IoUringConstants.MSG_NOSIGNAL;
         sqe->IoPrio = 0;
         sqe->UserData = EncodeUserData(_connectionId, WireGeneration, OpType.Send);
+        _sendOnWorker = _ring.LeaveSendToWorker(length);
+        if (_sendOnWorker)
+            sqe->Flags |= IoUringConstants.IOSQE_ASYNC;
         HasSendInFlight = true;
         return true;
     }

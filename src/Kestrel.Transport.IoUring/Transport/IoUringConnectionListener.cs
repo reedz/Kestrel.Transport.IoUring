@@ -687,6 +687,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 // A host can allow setting a ring up and forbid entering it. While Bind waits, there is still a way back.
                 if (_ring.CheckEnter() is not 0 and var errno)
                     throw new InvalidOperationException($"io_uring_enter failed with errno {errno}");
+                _ring.EnableWorkers(_options.WorkerSendThreshold);
                 // Only now, or the ring would count as busy. And only here: the kernel cancels a thread's requests when it exits.
                 SubmitAccept();
                 SubmitEventFdRead();
@@ -2420,8 +2421,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             static conn => conn.AbandonAfterFailedTeardown());
 
         // A request the kernel has taken holds its own reference to the socket, so closing our descriptor is safe. A poll thread
-        // may still take one, and would look the descriptor's number up only then: those stay open. The connections are
-        // reset already.
+        // may still take one, and would look the descriptor's number up only then, and so does a worker thread: those stay open. The
+        // connections are reset already.
         if (_ring.UsesSqPollThread)
         {
             StopListening();
@@ -2432,7 +2433,11 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 connections,
                 "connection close",
                 RunDisposeCleanupStep,
-                static conn => conn.CloseSocketFd());
+                static conn =>
+                {
+                    if (!conn.SendNeedsDescriptor)
+                        conn.CloseSocketFd();
+                });
             ReleaseListenSocket(unregisterFixedFile: false);
         }
 

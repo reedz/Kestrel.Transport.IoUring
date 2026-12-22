@@ -405,6 +405,49 @@ public sealed class Ring : IDisposable
     /// <summary>The calling thread is the only one that prepares requests from now on. Checked in debug builds.</summary>
     internal void TakeOwnership() => _ownerThreadId = Environment.CurrentManagedThreadId;
 
+    // Large sends take place in io_uring_enter, on the owner's thread: about 40 us for 128 KB. If there are many, the ring falls behind
+    // while other processors are idle, and once behind it took up to half a second to catch up (measured at 70% load). So what exceeds
+    // this many bytes in one submission is left to the kernel's worker threads. That costs more in total, hence not all of it: with
+    // 1 MB, large responses were 9% faster at full load, but one run in eight still had a stall of 0.1 s.
+    internal const int DefaultWorkerSendThreshold = 512 * 1024;
+    private const int SmallSend = 16 * 1024; // cheaper than handing it over
+    private const int MaxWorkers = 8;
+    private int _workerSendThreshold;
+    private long _stagedSendBytes;
+
+    /// <summary>Whether sends may take place on worker threads of the kernel.</summary>
+    internal bool HasWorkers { get; private set; }
+
+    internal long WorkerSendsForTests { get; private set; }
+
+    /// <summary>
+    /// Owner thread. Allows worker threads, if the kernel accepts a limit for them: without one it would create a thread for every send
+    /// that waits. 0 leaves all sends to them (tests).
+    /// </summary>
+    internal unsafe void EnableWorkers(int sendThreshold)
+    {
+        if (!RequiresGetEventsToDrain)
+            return; // before Linux 6.1
+
+        uint limit = (uint)Math.Clamp(Environment.ProcessorCount, 2, MaxWorkers);
+        uint* limits = stackalloc uint[2] { limit, limit }; // for files, and for everything else
+        HasWorkers = IoUringNative.IoUringRegister(_ringFd, IoUringConstants.IORING_REGISTER_IOWQ_MAX_WORKERS, (nint)limits, 2) >= 0;
+        _workerSendThreshold = sendThreshold;
+    }
+
+    /// <summary>Owner thread, for each send it prepares: whether this one should be left to a worker thread.</summary>
+    internal bool LeaveSendToWorker(int bytes)
+    {
+        if (HasWorkers && _stagedSendBytes + bytes > _workerSendThreshold && (bytes >= SmallSend || _workerSendThreshold == 0))
+        {
+            WorkerSendsForTests++;
+            return true;
+        }
+
+        _stagedSendBytes += bytes;
+        return false;
+    }
+
     [Conditional("DEBUG")]
     private void VerifyOwner()
     {
@@ -535,6 +578,7 @@ public sealed class Ring : IDisposable
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         uint flushed;
         lock (SubmitLock) { flushed = _sq.Flush(); }
+        _stagedSendBytes = 0;
         uint flags = NeedsGetEvents ? IoUringConstants.IORING_ENTER_GETEVENTS : 0u;
         if (NeedsSqPollWakeup())
             flags |= IoUringConstants.IORING_ENTER_SQ_WAKEUP;
@@ -555,6 +599,7 @@ public sealed class Ring : IDisposable
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         uint flushed;
         lock (SubmitLock) { flushed = _sq.Flush(); }
+        _stagedSendBytes = 0;
         uint flags = minComplete > 0 || NeedsGetEvents
             ? IoUringConstants.IORING_ENTER_GETEVENTS
             : 0u;

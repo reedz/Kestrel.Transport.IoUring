@@ -51,6 +51,9 @@ public sealed class IoUringTransportOptions
     /// <summary>Kestrel's compatibility switch: end failed connections with FIN instead of RST.</summary>
     internal bool FinOnError { get; set; } = s_finOnError;
 
+    // More than this in one submission is sent by worker threads of the kernel; 0: everything.
+    internal int WorkerSendThreshold { get; set; } = Ring.DefaultWorkerSendThreshold;
+
     // Process-wide unless a test sets its own.
     internal ReceiveBudget ReceiveBudget { get; set; } = ReceiveBudget.Shared;
 

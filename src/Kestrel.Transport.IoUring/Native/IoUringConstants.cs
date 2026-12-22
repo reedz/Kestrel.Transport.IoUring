@@ -113,6 +113,7 @@ internal static class IoUringConstants
 
     // SQE flags for buffer selection.
     public const byte IOSQE_BUFFER_SELECT = 1 << 5;
+    public const byte IOSQE_ASYNC = 1 << 4;
 
     // CQE flags.
     public const uint IORING_CQE_F_BUFFER = 1u << 0; // CQE has buffer ID in upper flags
@@ -123,6 +124,7 @@ internal static class IoUringConstants
 
     // io_uring_register opcodes for buffer rings.
     public const uint IORING_REGISTER_PBUF_RING = 22;
+    public const uint IORING_REGISTER_IOWQ_MAX_WORKERS = 19;
     public const uint IORING_UNREGISTER_PBUF_RING = 23;
 
     // io_uring_register opcodes for file and ring registration.
