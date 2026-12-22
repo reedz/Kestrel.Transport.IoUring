@@ -111,11 +111,9 @@ public sealed class IoUringTransportFactory :
                 cancellationToken).ConfigureAwait(false);
         }
 
-        if (_options.ThreadCount > 1)
+        if (listenerOptions.ThreadCount > 1)
         {
-            _logger.LogInformation(
-                "Starting io_uring transport with {ThreadCount} rings (SO_REUSEPORT).",
-                _options.ThreadCount);
+            _logger.LogInformation("Starting io_uring transport with {ThreadCount} rings.", listenerOptions.ThreadCount);
             try
             {
                 var multiListener = new IoUringMultiListener(endpoint, listenerOptions, _loggerFactory);

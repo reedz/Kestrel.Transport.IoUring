@@ -11,12 +11,14 @@ A Linux `io_uring` transport for ASP.NET Core Kestrel. It is registered as an
 
 - Multishot accept with automatic single-shot fallback.
 - Multishot receive backed by provided buffer rings, including cancellation under pipe backpressure.
-- Small-response sends through per-connection pinned scratch buffers.
-- Connection pipes on recycled pinned 4 KiB blocks: Kestrel's memory pool, as the socket transport uses.
+- Connection pipes on Kestrel's memory pool, as the socket transport uses; responses are sent straight from its pinned blocks.
+- Application work handed to the ThreadPool in batches, one wake-up for many requests.
+- The connection behaviour of Kestrel's socket transport: resets, half-closed connections, aborts and backpressure look the same to
+  the application ([docs/LIFECYCLE.md](docs/LIFECYCLE.md)), and the same tests run against both.
 - Optional registered file descriptors (`EnableRegisteredFiles`).
 - Generation-tagged connection slots that reject stale completions.
-- One IO-loop thread per ring and optional multi-ring listeners (per-ring `SO_REUSEPORT` sockets by default, or one
-  shared, exclusively bound socket).
+- One IO thread per ring, and as many rings as the machine calls for (per-ring `SO_REUSEPORT` sockets by default, or one shared,
+  exclusively bound socket).
 - Socket fallback for unsupported hosts, setup failures, and non-IP endpoints.
 - Targets .NET 10 and .NET 11.
 
@@ -25,8 +27,8 @@ A Linux `io_uring` transport for ASP.NET Core Kestrel. It is registered as an
 - Linux 6.0+ for the default receive path (multishot receive with provided buffer rings).
 - Linux 5.10-5.19 works through automatic single-shot receive, which is slower and not covered by CI.
   Older kernels, and environments whose io_uring does not implement the opcodes the transport needs (checked with
-  `IORING_REGISTER_PROBE`, for example gVisor's experimental support), use SocketTransport. Only Linux 6.17 has
-  been tested.
+  `IORING_REGISTER_PROBE`, for example gVisor's experimental support), use SocketTransport. Only Linux 6.17 and 7.0
+  have been tested.
 - .NET 10 or later.
 
 Containers or hosts that block `io_uring_setup` through seccomp,
@@ -43,17 +45,14 @@ dotnet add package Kestrel.Transport.IoUring
 ```csharp
 var builder = WebApplication.CreateBuilder(args);
 
-builder.WebHost.UseIoUring(options =>
-{
-    options.RingSize = 1024;
-    options.MaxConnections = 16_384;
-});
+builder.WebHost.UseIoUring();
 
 var app = builder.Build();
 app.MapGet("/", () => "Hello from io_uring!");
 app.Run();
 ```
 
+The defaults suit most applications; `UseIoUring(options => ...)` changes them.
 `UseIoUring()` is also available on `IHostBuilder`. For direct DI registration,
 use `services.AddIoUringTransport(...)`.
 
@@ -66,12 +65,12 @@ use `services.AddIoUringTransport(...)`.
 | `ReceiveBufferSize` | 2048 | Bytes per receive buffer. |
 | `MaxConnections` | 16384 | Simultaneous connection limit for the listener, shared by all of its rings (one admission count, so an uneven spread of connections cannot make one ring refuse connections while another has room). |
 | `AcceptQueueCapacity` | 1024 | Accepted connections waiting for Kestrel. When it is full the transport pauses accepting (clients wait in the listen backlog) instead of aborting connections. |
-| `ThreadCount` | 1 | Rings/listener threads. With more than 1, each ring binds its own `SO_REUSEPORT` socket by default (see `EnableReusePort`); an explicit port is first checked with an exclusive bind, so a second instance fails with Kestrel's "address already in use" like the default single-ring listener. |
-| `EnableReusePort` | `true` | With `ThreadCount` > 1: per-ring `SO_REUSEPORT` sockets, the kernel spreading connections by hash (multishot accept per ring). Any process running as the same user can join an `SO_REUSEPORT` group later and receive connections. `false` makes the rings accept from one exclusively bound socket that nothing else can join, with one single-shot accept per ring, which absorbs bursts of new connections much more slowly (see `docs/KNOWN-ISSUES.md`). |
+| `ThreadCount` | 0 (auto) | Rings, each with its own IO thread. 0 means one for every two processors, at most 8. With more than one, each ring binds its own `SO_REUSEPORT` socket by default (see `EnableReusePort`); an explicit port is first checked with an exclusive bind, so a second instance fails with Kestrel's "address already in use" like a single-ring listener. |
+| `EnableReusePort` | `true` | With more than one ring: per-ring `SO_REUSEPORT` sockets, the kernel spreading connections by hash (multishot accept per ring). Any process running as the same user can join an `SO_REUSEPORT` group later and receive connections. `false` makes the rings accept from one exclusively bound socket that nothing else can join, with one single-shot accept per ring, which absorbs bursts of new connections much more slowly (see `docs/KNOWN-ISSUES.md`). |
 | `EnableMultishotAccept` | `true` | Multishot accept with kernel fallback. Not used by the rings of a multi-ring listener with `EnableReusePort=false`. |
 | `EnableBufferRing` | `true` | Provided-buffer multishot receive. |
 | `EnableRegisteredFiles` | `false` | Fixed-file table; adds synchronous updates on connection churn. |
-| `UnsafeInlineScheduling` | `true` | Runs Kestrel processing on the IO thread; disable for blocking middleware. |
+| `UnsafeInlineScheduling` | `false` | Runs the application on the ring's IO thread instead of the ThreadPool. Saves a thread switch per request, but one request that blocks or computes for long holds up every connection of its ring. |
 | `RequireIoUring` | `false` | Throw instead of silently falling back to SocketTransport when io_uring is unavailable or ring setup fails (also `IOURING_REQUIRE=1`). |
 | `ListenBacklog` | 512 | `listen(2)` backlog. When not set, `SocketTransportOptions.Backlog` applies. |
 

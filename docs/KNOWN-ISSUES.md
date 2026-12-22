@@ -46,10 +46,10 @@ probe showed it; otherwise it was established by independent source reviews.
 
 ## Receive path
 
-* **Pending-data allowance.** The per-connection cap on receive data queued behind a paused pipe is
-  `max(8 MiB, CQ entries x receive buffer size)`; with the defaults and 16,384 connections that is an allowance of
-  about 128 GiB in total. It is a runaway guard for completions already in flight, not memory-DoS protection, which
-  would need an aggregate budget.
+* **Data received for a paused connection is queued, within limits.** Completions that are already on their way when a connection's
+  input pauses have to be kept: at most `max(8 MiB, CQ entries x receive buffer size)` per connection, and between 16 and 256 MiB
+  for the whole process, depending on its memory. A connection that would exceed either is aborted. SocketTransport has no such
+  limit because it reads only when there is room.
 * **Kernels older than 6.0** use single-shot receive by design (5.10-5.19), and kernels older than 5.10 or rings that
   do not implement the transport's opcodes (checked with `IORING_REGISTER_PROBE`) use SocketTransport. CI runs the
   whole suite on the single-shot path (`TEST_IOURING_SINGLESHOT=1`) but on a current kernel; no 5.x kernel has been

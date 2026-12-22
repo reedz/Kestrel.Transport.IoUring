@@ -61,7 +61,8 @@ public sealed class IoUringTransportOptions
     /// <summary>
     /// The options listeners actually use: these options plus the <see cref="SocketTransportOptions"/> settings
     /// that mean the same thing for this transport (<c>NoDelay</c>, <c>Backlog</c>, <c>MaxReadBufferSize</c>,
-    /// <c>MaxWriteBufferSize</c>). An explicitly set <see cref="ListenBacklog"/> wins over <c>Backlog</c>.
+    /// <c>MaxWriteBufferSize</c>). An explicitly set <see cref="ListenBacklog"/> wins over <c>Backlog</c>. An automatic
+    /// <see cref="ThreadCount"/> becomes a number.
     /// </summary>
     internal IoUringTransportOptions ResolveWith(SocketTransportOptions socketOptions)
     {
@@ -71,6 +72,8 @@ public sealed class IoUringTransportOptions
         resolved.NoDelay = socketOptions.NoDelay;
         resolved.MaxReadBufferSize = socketOptions.MaxReadBufferSize;
         resolved.MaxWriteBufferSize = socketOptions.MaxWriteBufferSize;
+        if (ThreadCount == 0)
+            resolved.ThreadCount = GetAutomaticThreadCount(Environment.ProcessorCount, MaxConnections);
         return resolved;
     }
 
@@ -92,12 +95,14 @@ public sealed class IoUringTransportOptions
     public int ReceiveBufferSize { get; set; } = 2048;
 
     /// <summary>
-    /// Number of IO threads (each with its own io_uring ring). Defaults to 1.
-    /// When greater than 1, multiple listen sockets with SO_REUSEPORT are created
-    /// and the kernel distributes incoming connections across them.
-    /// On multi-core servers, set to <c>Environment.ProcessorCount</c> for best throughput.
+    /// Number of rings, each with its own IO thread. <c>0</c>, the default, chooses one ring for every two processors, at
+    /// most 8. With more than one ring the kernel distributes incoming connections across them; see
+    /// <see cref="EnableReusePort"/> for how they share the port.
     /// </summary>
-    public int ThreadCount { get; set; } = 1;
+    public int ThreadCount { get; set; }
+
+    internal static int GetAutomaticThreadCount(int processorCount, int maxConnections) =>
+        Math.Max(1, Math.Min(processorCount / 2, Math.Min(8, maxConnections)));
 
     /// <summary>
     /// Enable SQPOLL mode: the kernel polls the SQ ring in a dedicated kernel thread,
@@ -187,12 +192,12 @@ public sealed class IoUringTransportOptions
     public int BufferRingSize { get; set; }
 
     /// <summary>
-    /// When true, Kestrel HTTP processing runs inline on the IO loop thread,
-    /// eliminating cross-thread hops for maximum throughput (Seastar/ScyllaDB model).
-    /// When false, HTTP processing runs on the ThreadPool (safer for blocking middleware).
-    /// Defaults to true. Set to false if middleware performs blocking I/O.
+    /// Runs the application on the ring's IO thread instead of the ThreadPool. This saves a thread switch per request, but
+    /// while one request computes or blocks, every other connection of that ring waits, and a request that blocks on another
+    /// connection of the same ring never finishes. Defaults to <c>false</c>, as for Kestrel's socket transport
+    /// (<c>UnsafePreferInlineScheduling</c>).
     /// </summary>
-    public bool UnsafeInlineScheduling { get; set; } = true;
+    public bool UnsafeInlineScheduling { get; set; }
 
     /// <summary>
     /// Returns the configured ring size.
@@ -274,9 +279,9 @@ public sealed class IoUringTransportOptions
             throw new ArgumentOutOfRangeException(nameof(AcceptQueueCapacity), "AcceptQueueCapacity must be positive.");
         if (ReceiveBufferSize < 1)
             throw new ArgumentOutOfRangeException(nameof(ReceiveBufferSize), "ReceiveBufferSize must be positive.");
-        if (ThreadCount < 1 || ThreadCount > MaxConnections)
+        if (ThreadCount < 0 || ThreadCount > MaxConnections)
             throw new ArgumentOutOfRangeException(nameof(ThreadCount),
-                "ThreadCount must be positive and no greater than MaxConnections.");
+                "ThreadCount must be 0 (automatic) or a positive number no greater than MaxConnections.");
         if (LogPoolStatsInterval < 0)
             throw new ArgumentOutOfRangeException(nameof(LogPoolStatsInterval),
                 "LogPoolStatsInterval cannot be negative.");

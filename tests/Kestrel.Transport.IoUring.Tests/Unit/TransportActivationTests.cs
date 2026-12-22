@@ -79,7 +79,7 @@ public class TransportActivationTests
     public async Task Bind_WhenRingSetupFails_AndRequired_Throws()
     {
         var factory = CreateFactory(
-            new IoUringTransportOptions { RequireIoUring = true },
+            new IoUringTransportOptions { RequireIoUring = true, ThreadCount = 1 },
             isSupported: () => true,
             createRing: (_, _) => throw new InvalidOperationException("io_uring_setup failed with errno 12"));
 
@@ -94,7 +94,7 @@ public class TransportActivationTests
     public async Task Bind_WhenRingSetupFails_NotRequired_FallsBackAndRecordsReason()
     {
         var factory = CreateFactory(
-            new IoUringTransportOptions(),
+            new IoUringTransportOptions { ThreadCount = 1 },
             isSupported: () => true,
             createRing: (_, _) => throw new InvalidOperationException("io_uring_setup failed with errno 12"));
 
@@ -135,7 +135,8 @@ public class TransportActivationTests
 
         var binding = factory.Bindings.Should().ContainSingle().Subject;
         binding.Mode.Should().Be(IoUringBindingMode.IoUring);
-        binding.RingCount.Should().Be(1);
+        binding.RingCount.Should().Be(
+            IoUringTransportOptions.GetAutomaticThreadCount(Environment.ProcessorCount, 16384), "the ring count is automatic by default");
         binding.FallbackReason.Should().BeNull();
         ((IPEndPoint)binding.EndPoint).Port.Should().BeGreaterThan(0, "the bound port must be reported, not the requested port 0");
     }

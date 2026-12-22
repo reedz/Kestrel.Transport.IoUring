@@ -14,7 +14,7 @@
     <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
 
     <PackageId>Kestrel.Transport.IoUring</PackageId>
-    <Version>2.4.0</Version>
+    <Version>3.0.0</Version>
     <Authors>reedz</Authors>
     <Description>Production-oriented io_uring transport for ASP.NET Core Kestrel with multishot accept/receive, provided buffer rings, lifecycle-safe cancellation, multi-ring listeners, and SocketTransport fallback.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
@@ -25,7 +25,29 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <Copyright>Copyright (c) 2026 reedz</Copyright>
     <PackageReleaseNotes>
-v2.4.0
+v3.0.0
+Breaking changes
+- .NET 10 and .NET 11 only; .NET 8 and .NET 9 are out of support.
+- Applications run on the ThreadPool by default, as with Kestrel's socket transport, so a request that blocks no longer holds up every
+  connection of its ring. UnsafeInlineScheduling = true restores the old behaviour.
+- ThreadCount defaults to 0: the number of rings follows the number of processors. Set it to 1 for a single ring with an exclusively
+  bound socket; EnableReusePort describes how several rings share the port.
+- Connections end the way they do with the socket transport. A reset by the peer or a failed receive ends the input with
+  an exception instead of a normal end of data, and an aborted connection is reset (RST) instead of closed (FIN), so that neither
+  side takes a truncated message for a complete one.
+
+Fixes
+- A response could be written into memory that already belonged to another connection when the peer closed its side while the
+  response was being written. All earlier versions are affected; upgrading is strongly recommended.
+- Reads that never finished after the application completed its output, or while it drained a large upload.
+- ConnectionClosed did not fire in some cases, and its callbacks could stall or deadlock the ring. They now run on the ThreadPool.
+- Connections still waiting to be accepted at shutdown were left open.
+- A log provider that throws no longer ends the process.
+- Data received for connections that are not reading is limited across the process.
+- EnableSingleIssuer, EnableDeferTaskRun and EnableSqPoll work reliably, and are tested.
+- Connections provide IMemoryPoolFeature, IConnectionSocketFeature and the other features of the socket transport.
+
+v2.4.0 (not published separately)
 - UnbindAsync only stops accepting; Kestrel's graceful shutdown can drain live connections (previously every
   connection was aborted). DisposeAsync force-aborts what the application has not disposed and waits for connection
   finalization.

@@ -99,7 +99,7 @@ public class KestrelIntegrationTests : IAsyncLifetime
             Ring.IsSupported ? IoUringBindingMode.IoUring : IoUringBindingMode.SocketFallback,
             "a green integration run must not be produced by the socket transport on an io_uring host");
         if (Ring.IsSupported)
-            binding.RingCount.Should().Be(1);
+            binding.RingCount.Should().BePositive();
     }
 
     [Fact]

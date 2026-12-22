@@ -132,29 +132,22 @@ public class ConnectionCorrectnessTests
         options.EffectiveRingSize.Should().Be(256);
     }
 
-    // --- Fix #4: UnsafeInlineScheduling option ---
-
-    [Fact]
-    public void UnsafeInlineScheduling_DefaultsToTrue()
+    [Theory]
+    [InlineData(1, 16384, 1)]
+    [InlineData(3, 16384, 1)]
+    [InlineData(8, 16384, 4)]
+    [InlineData(64, 16384, 8)]
+    [InlineData(64, 2, 2)]
+    public void AutomaticThreadCount_IsOneRingForTwoProcessors_WithinLimits(int processors, int maxConnections, int expected)
     {
-        var options = new IoUringTransportOptions();
-        options.UnsafeInlineScheduling.Should().BeTrue(
-            "inline scheduling should default to true for maximum performance");
-    }
-
-    [Fact]
-    public void UnsafeInlineScheduling_CanBeDisabled()
-    {
-        var options = new IoUringTransportOptions { UnsafeInlineScheduling = false };
-        options.UnsafeInlineScheduling.Should().BeFalse(
-            "users should be able to disable inline scheduling for safety");
+        IoUringTransportOptions.GetAutomaticThreadCount(processors, maxConnections).Should().Be(expected);
     }
 
     [Theory]
     [InlineData(0, 1024, 1, 256)]
     [InlineData(1, 1024, 1, 256)]
     [InlineData(256, 0, 1, 256)]
-    [InlineData(256, 1024, 0, 256)]
+    [InlineData(256, 1024, -1, 256)]
     [InlineData(256, 4, 5, 256)]
     [InlineData(3, 1024, 1, 256)]
     [InlineData(65536, 1024, 1, 256)]
