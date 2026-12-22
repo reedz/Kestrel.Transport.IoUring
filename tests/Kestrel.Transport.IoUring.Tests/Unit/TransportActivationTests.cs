@@ -109,7 +109,7 @@ public class TransportActivationTests
     [Fact]
     public async Task Bind_WhenTheRingCannotBeEnabled_FallsBack()
     {
-        if (!Ring.IsSupported) return;
+        if (!Ring.IsSupported || TestTransport.RingLane == "plain") return; // nothing to enable without the flags
 
         var factory = CreateFactory(
             new IoUringTransportOptions { ThreadCount = 1, EnableSingleIssuer = true },
