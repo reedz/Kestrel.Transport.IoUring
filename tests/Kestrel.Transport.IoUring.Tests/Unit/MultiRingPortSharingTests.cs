@@ -370,9 +370,8 @@ public class MultiRingPortSharingTests
                 servers.Add((await listener.AcceptAsync().AsTask().WaitAsync(Limit))!);
                 if (i == 3)
                     Loads().Should().Equal(4, 0, 0, 0);
-                // While one is handed over it counts twice for a moment, so another ring may start one early.
                 if (i == 15)
-                    Loads().Should().Match(loads => loads.ElementAt(0) >= 7 && loads.ElementAt(1) >= 7 && loads.ElementAt(3) == 0);
+                    Loads().Should().Equal(8, 8, 0, 0);
             }
 
             Loads().Should().OnlyContain(load => load >= 9 && load <= 11);

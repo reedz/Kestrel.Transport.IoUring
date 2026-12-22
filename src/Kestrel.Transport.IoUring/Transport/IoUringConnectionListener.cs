@@ -1748,11 +1748,11 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     {
         while (_handedOver.TryDequeue(out int socketFd))
         {
+            Interlocked.Decrement(ref _handedOverCount);
             if (_stopping)
                 Libc.close(socketFd);
             else
                 AcceptConnection(socketFd);
-            Interlocked.Decrement(ref _handedOverCount);
         }
     }
 
