@@ -43,6 +43,8 @@ dotnet add package Kestrel.Transport.IoUring
 ## Usage
 
 ```csharp
+using Kestrel.Transport.IoUring;
+
 var builder = WebApplication.CreateBuilder(args);
 
 builder.WebHost.UseIoUring();
@@ -102,6 +104,9 @@ disposal is bounded, also with several rings, so a stuck ring cannot hang host s
 served each listener (for example before trusting a benchmark), resolve the factory and read `Bindings`:
 
 ```csharp
+using Kestrel.Transport.IoUring.Transport;
+using Microsoft.AspNetCore.Connections;
+
 var factory = app.Services.GetServices<IConnectionListenerFactory>()
     .OfType<IoUringTransportFactory>().Single();
 foreach (var b in factory.Bindings)
