@@ -128,6 +128,53 @@ public class AcceptAdmissionTests
         }
     }
 
+    [Fact]
+    public async Task ReceiveThatCannotBeStarted_AbortsTheConnection_WhichIsDeliveredOnce()
+    {
+        if (!Ring.IsSupported) return;
+
+        // The second and third connection wait for room in the channel first.
+        var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1, AcceptQueueCapacity = 1 });
+        var listener = new IoUringConnectionListener(
+            new IPEndPoint(IPAddress.Loopback, 0),
+            new Ring((uint)options.EffectiveRingSize, options.SetupFlags),
+            options,
+            NullLogger<IoUringConnectionListener>.Instance)
+        {
+            ReceiveArmingForTests = static () => throw new OutOfMemoryException("injected"),
+        };
+        listener.Bind(options.ListenBacklog);
+        var clients = new List<TcpClient>();
+        try
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                clients.Add(new TcpClient());
+                // The reset can arrive before the client's own call has returned.
+                try { await clients[i].ConnectAsync((IPEndPoint)listener.EndPoint); }
+                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset) { }
+            }
+
+            var delivered = new HashSet<string>();
+            for (int i = 0; i < 3; i++)
+            {
+                ConnectionContext connection = (await listener.AcceptAsync().AsTask().WaitAsync(Limit))!;
+                delivered.Add(connection.ConnectionId).Should().BeTrue();
+                Func<Task> read = async () => await connection.Transport.Input.ReadAsync().AsTask().WaitAsync(Limit);
+                await read.Should().ThrowAsync<ConnectionAbortedException>();
+                await connection.DisposeAsync().AsTask().WaitAsync(Limit);
+            }
+            await Conformance.TransportHarness.WaitUntilAsync(() => listener.ActiveConnectionCountForTests == 0, "all have ended");
+            listener.AdmittedForTests.Should().Be(0);
+        }
+        finally
+        {
+            await listener.DisposeAsync().AsTask().WaitAsync(Limit);
+            foreach (TcpClient client in clients)
+                client.Dispose();
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

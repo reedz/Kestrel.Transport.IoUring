@@ -118,6 +118,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     // Test seam: invoked at the top of every IO-loop iteration so tests can inject loop faults. Null in production.
     internal Action? IoLoopIterationHook { get; set; }
 
+    // Test seam: invoked before the first receive of a connection is armed. Null in production.
+    internal Action? ReceiveArmingForTests { get; set; }
+
     internal enum TeardownOutcome { NotRun, Quiesced, Quarantined }
 
     // Written by the thread that drained the ring (the IO loop, or the disposing thread if the loop never ran).
@@ -798,7 +801,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             Volatile.Write(ref _teardownOutcome, (int)outcome);
             // No request names it any more. If this loop failed, whoever lent the socket can close it without waiting for the disposal.
             if (outcome == TeardownOutcome.Quiesced)
-                ReleaseListenSocket(unregisterFixedFile: false);
+                ReleaseListenSocket(unregisterFixedFile: true);
             // Nothing will retry receives for this listener any more.
             ReportRecvRetryDepth(loopEnded: true);
             // Nor release connections through the normal close path: return their admission (shared with sibling
@@ -1992,7 +1995,17 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     {
         if (!_acceptChannel.Writer.TryWrite(conn))
             return false;
-        ArmReceive(conn);
+
+        // From here on it is the application's: whatever fails ends it like any other connection in use.
+        try
+        {
+            ReceiveArmingForTests?.Invoke();
+            ArmReceive(conn);
+        }
+        catch (Exception ex)
+        {
+            ShutDown(conn, new ConnectionAbortedException("Receiving from the connection could not be started.", ex));
+        }
         return true;
     }
 

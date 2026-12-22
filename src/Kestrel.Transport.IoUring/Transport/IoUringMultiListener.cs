@@ -28,6 +28,7 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
     private readonly SemaphoreSlim _acceptReadLock = new(1, 1);
     private Task? _unbindTask;
     private Task? _disposeTask;
+    private readonly CancellationTokenSource _disposing = new();
 
     /// <summary>How long disposal waits for the workers to finish unbinding before it disposes them anyway.</summary>
     internal TimeSpan ShutdownStepTimeout { get; set; } = TimeSpan.FromSeconds(5);
@@ -116,9 +117,16 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
     /// </summary>
     private async Task StopSharedListeningWithTheLastRingAsync()
     {
-        foreach (IMultiListenerWorker worker in _workers)
-            await ((IoUringConnectionListener)worker).IoLoopStopped.ConfigureAwait(false);
-        StopSharedListening();
+        try
+        {
+            foreach (IMultiListenerWorker worker in _workers)
+                await ((IoUringConnectionListener)worker).IoLoopStopped.WaitAsync(_disposing.Token).ConfigureAwait(false);
+            StopSharedListening();
+        }
+        catch (OperationCanceledException)
+        {
+            // Disposal does it. Going on waiting for a ring that is stuck would keep all the others with it.
+        }
     }
 
     internal static IoUringTransportOptions CreateWorkerOptions(
@@ -169,7 +177,6 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
         Socket? boundSocket)
     {
         var workers = new IMultiListenerWorker[threadCount];
-        var logger = loggerFactory.CreateLogger<IoUringConnectionListener>();
         EndPoint publishedEndPoint = endPoint;
         int createdWorkers = 0;
         uint setupFlags = GetSetupFlags(options);
@@ -205,6 +212,7 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
 
         try
         {
+            var logger = loggerFactory.CreateLogger<IoUringConnectionListener>();
             for (int i = 0; i < threadCount; i++)
             {
                 var workerOptions = CreateWorkerOptions(
@@ -485,6 +493,7 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
     private async Task DisposeCoreAsync()
     {
         List<Exception>? failures = null;
+        _disposing.Cancel();
 
         // Bounded like the single-ring listener's unbind: a worker whose IO loop is wedged never finishes unbinding,
         // and its own DisposeAsync (bounded, and quarantining such a ring) must still run.
