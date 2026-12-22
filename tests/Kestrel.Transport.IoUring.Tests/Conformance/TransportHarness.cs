@@ -38,7 +38,7 @@ internal sealed class TransportHarness : IAsyncDisposable
 
     public IConnectionListener Listener { get; }
 
-    /// <summary>The connections' pipe pool (io_uring only).</summary>
+    /// <summary>The connections' pipe pool (io_uring without a custom pool only).</summary>
     public PoisoningMemoryPool? Pool { get; }
 
     /// <summary>Every transport the running host and lane support; the socket oracle always runs.</summary>
@@ -62,7 +62,8 @@ internal sealed class TransportHarness : IAsyncDisposable
         TransportKind kind,
         Action<IoUringTransportOptions>? configure = null,
         Action<SocketTransportOptions>? configureSockets = null,
-        ILoggerFactory? loggerFactory = null)
+        ILoggerFactory? loggerFactory = null,
+        MemoryPool<byte>? customPool = null)
     {
         var socketOptions = new SocketTransportOptions();
         configureSockets?.Invoke(socketOptions);
@@ -83,9 +84,10 @@ internal sealed class TransportHarness : IAsyncDisposable
             };
             configure?.Invoke(options);
             TestTransport.ApplyLane(options);
-            pool = new PoisoningMemoryPool();
+            if (customPool == null)
+                customPool = pool = new PoisoningMemoryPool();
             factory = new IoUringTransportFactory(
-                Options.Create(options), Options.Create(socketOptions), loggerFactory, new SinglePool(pool));
+                Options.Create(options), Options.Create(socketOptions), loggerFactory, new SinglePool(customPool));
         }
 
         return new TransportHarness(kind, await factory.BindAsync(new IPEndPoint(IPAddress.Loopback, 0)), pool);

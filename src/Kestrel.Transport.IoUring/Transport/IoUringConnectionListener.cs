@@ -193,7 +193,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     {
         EndPoint = endPoint;
         _ring = ring;
-        _logger = logger;
+        _logger = logger = new ContainedLogger(logger);
         // A multi-ring listener passes one admission shared by all of its rings.
         _admission = admission ?? new ConnectionAdmission(options.MaxConnections);
         _maxConnections = options.MaxConnections;
