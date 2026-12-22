@@ -51,8 +51,8 @@ public sealed class IoUringTransportOptions
     /// <summary>Kestrel's compatibility switch: end failed connections with FIN instead of RST.</summary>
     internal bool FinOnError { get; set; } = s_finOnError;
 
-    // What a ring sends itself in one submission; ThreadPool threads send the rest, if there is a processor for them. 0: nothing.
-    internal int SendLimit { get; set; } = Environment.ProcessorCount == 1 ? int.MaxValue : Ring.DefaultSendLimit;
+    // What a ring sends itself in one submission; the rest is offered to ThreadPool threads, if there is a processor for them.
+    internal int DirectSendLimit { get; set; } = Environment.ProcessorCount == 1 ? int.MaxValue : DirectSends.DefaultLimit;
 
     // Process-wide unless a test sets its own.
     internal ReceiveBudget ReceiveBudget { get; set; } = ReceiveBudget.Shared;

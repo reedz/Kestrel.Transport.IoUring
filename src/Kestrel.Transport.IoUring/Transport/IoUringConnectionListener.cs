@@ -47,6 +47,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
 
     // Pipe scheduler — routes output pipe reader continuations to the IO loop thread.
     private IoUringPipeScheduler? _pipeScheduler;
+    private DirectSends? _directSends;
 
     private readonly PipeScheduler _applicationScheduler;
     private readonly BatchingApplicationScheduler? _applicationBatches; // null with inline scheduling
@@ -192,7 +193,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         _logger = logger = new ContainedLogger(logger);
         // A multi-ring listener passes one admission shared by all of its rings.
         _admission = admission ?? new ConnectionAdmission(options.MaxConnections);
-        ring.SendLimit = options.SendLimit;
         _maxConnections = options.MaxConnections;
         _options = options;
         _applicationScheduler = options.UnsafeInlineScheduling
@@ -395,6 +395,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             _logger.LogDebug("IORING_SETUP_SINGLE_ISSUER is not supported by this kernel; continuing without it.");
         }
         _pipeScheduler = new IoUringPipeScheduler(WakeIoLoop);
+        _directSends = new DirectSends(_ring, _pipeScheduler, _options.DirectSendLimit);
 
         var ioThread = new Thread(RunIoLoop)
         {
@@ -464,6 +465,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     internal void WakeIoLoopForTests() => WakeIoLoop();
 
     internal System.IO.Pipelines.PipeScheduler? LoopSchedulerForTests => _pipeScheduler;
+
+    internal long DirectSendsForTests => _directSends!.OfferedForTests;
 
     internal System.Buffers.MemoryPool<byte> MemoryPoolForTests => _memoryPool;
 
@@ -747,6 +750,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                         // application thread that flushes meanwhile would take the loop for parked and wake it for nothing.
                         // Completions that found the queue full have to be fetched, even while there are always newer ones to handle.
                         if (_ring.HasUnsubmittedSqes || _ring.HasNodropOverflowBacklog)
+                            _ring.Submit();
+                        if (!_ring.TryPeekCompletion(out _) && _directSends!.TakeBack())
                             _ring.Submit();
                         if (!_ring.TryPeekCompletion(out _))
                             WaitForCompletions();
@@ -1887,7 +1892,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 maxWriteBufferSize: _options.MaxWriteBufferSize,
                 memoryPool: _memoryPool,
                 receiveBudget: _options.ReceiveBudget,
-                finOnError: _options.FinOnError);
+                finOnError: _options.FinOnError,
+                directSends: _directSends);
             // First, because ending the connection needs them.
             created.InitializeIoCallbacks(RequestRecvResubmit, RequestSendRetry, RequestShutdown, sendLoopEnded: OnReceiveEnded);
             SetConnection(slot, created);

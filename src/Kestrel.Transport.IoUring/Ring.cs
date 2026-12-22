@@ -405,39 +405,11 @@ public sealed class Ring : IDisposable
     /// <summary>The calling thread is the only one that prepares requests from now on. Checked in debug builds.</summary>
     internal void TakeOwnership() => _ownerThreadId = Environment.CurrentManagedThreadId;
 
-    // Sends take place in io_uring_enter, on the owner's thread: about 40 us for 128 KB. If there are many, the ring falls behind while
-    // other processors are idle, and once behind it took up to half a second to catch up (measured at 70% load). So what exceeds this many
-    // bytes in one submission is left to other threads. That costs more in total, hence not all of it: with 1 MB, large responses were 9%
-    // faster at full load, but one run in eight still had a stall of 0.1 s.
-    internal const int DefaultSendLimit = 512 * 1024;
-    private const int SmallSend = 16 * 1024; // cheaper than handing it over
-    private long _stagedSendBytes;
-    private long _directSends;
+    /// <summary>Owner thread: bytes to send in requests the kernel has not taken yet. It sends them on this thread when it does.</summary>
+    internal long StagedSendBytes { get; set; }
 
-    /// <summary>How much the owner sends itself in one submission. 0: nothing, not even small sends (tests).</summary>
-    internal int SendLimit { get; set; } = int.MaxValue;
-
-    internal long DirectSendsForTests { get; private set; }
-
-    /// <summary>
-    /// Owner thread, before each send: whether it should take place on another thread, with a system call instead of a request. (A poll
-    /// thread of the kernel is one already.) If so, it counts as an operation of this ring until <see cref="EndDirectSend"/>.
-    /// </summary>
-    internal bool TryBeginDirectSend(int bytes)
-    {
-        if (UsesSqPollThread || _stagedSendBytes + bytes <= SendLimit || bytes < SmallSend && SendLimit != 0)
-        {
-            _stagedSendBytes += bytes;
-            return false;
-        }
-
-        _directSends++;
-        DirectSendsForTests++;
-        return true;
-    }
-
-    /// <summary>Owner thread: the other thread is done with the socket and the memory.</summary>
-    internal void EndDirectSend() => _directSends--;
+    /// <summary>Owner thread: sends of this ring's connections that other threads have or are offered. They count as outstanding.</summary>
+    internal long DirectSends { get; set; }
 
     [Conditional("DEBUG")]
     private void VerifyOwner()
@@ -470,7 +442,7 @@ public sealed class Ring : IDisposable
 
     /// <summary>Submitted requests that have not yet posted their final completion, and sends that take place on other threads.</summary>
     /// <remarks>A ring that was never enabled cannot have handed anything to the kernel.</remarks>
-    internal long OutstandingOperations => IsDisabled ? 0 : _acquiredSqes - _terminalCompletions + _directSends;
+    internal long OutstandingOperations => IsDisabled ? 0 : _acquiredSqes - _terminalCompletions + DirectSends;
 
     /// <summary>
     /// Stops handing out SQEs (<see cref="TryGetSqe"/> reports a full queue from now on). Used once teardown has
@@ -645,7 +617,7 @@ public sealed class Ring : IDisposable
             throw new InvalidOperationException($"io_uring_enter failed with errno {err}");
         }
         if (ret >= toSubmit)
-            _stagedSendBytes = 0;
+            StagedSendBytes = 0;
         return ret;
     }
 

@@ -16,6 +16,7 @@ namespace Kestrel.Transport.IoUring.Transport;
 internal sealed class IoUringPipeScheduler(Action wakeIoLoop) : PipeScheduler
 {
     private readonly ConcurrentQueue<(Action<object?> Callback, object? State)> _queue = new();
+    private DirectSend? _finishedSends; // linked, because finishing one must not fail for lack of memory
     private int _parked; // 1 while the loop waits and nobody has woken it yet
     private int _ioThreadId;
 
@@ -26,11 +27,36 @@ internal sealed class IoUringPipeScheduler(Action wakeIoLoop) : PipeScheduler
     public int LastDrainedCount { get; private set; }
 
     /// <summary>True if the queue has work.</summary>
-    public bool HasWork => !_queue.IsEmpty;
+    public bool HasWork => !_queue.IsEmpty || Volatile.Read(ref _finishedSends) != null;
 
     public override void Schedule(Action<object?> action, object? state)
     {
         _queue.Enqueue((action, state));
+        WakeParkedLoop();
+    }
+
+    /// <summary>Any thread: the loop sees the result of <paramref name="send"/> when it drains the next time.</summary>
+    public void Finish(DirectSend send)
+    {
+        Link(send);
+        WakeParkedLoop();
+    }
+
+    private void Link(DirectSend send)
+    {
+        DirectSend? first = Volatile.Read(ref _finishedSends);
+        while (true)
+        {
+            send.NextFinished = first;
+            DirectSend? seen = Interlocked.CompareExchange(ref _finishedSends, send, first);
+            if (seen == first)
+                return;
+            first = seen;
+        }
+    }
+
+    private void WakeParkedLoop()
+    {
         if (Environment.CurrentManagedThreadId == Volatile.Read(ref _ioThreadId))
             return;
 
@@ -43,7 +69,7 @@ internal sealed class IoUringPipeScheduler(Action wakeIoLoop) : PipeScheduler
     public bool TryPark()
     {
         Interlocked.Exchange(ref _parked, 1);
-        if (_queue.IsEmpty)
+        if (!HasWork)
             return true;
 
         Unpark();
@@ -53,11 +79,34 @@ internal sealed class IoUringPipeScheduler(Action wakeIoLoop) : PipeScheduler
     /// <summary>Loop thread, when it runs again. What is scheduled from now on is seen before it waits the next time.</summary>
     public void Unpark() => Volatile.Write(ref _parked, 0);
 
-    /// <summary>Loop thread: runs everything that is queued.</summary>
+    // The loop has completions to handle and commands to follow in between, even if work keeps coming.
+    private const int MaxDrained = 1024;
+
+    /// <summary>Loop thread: runs what is queued, but not without end. The loop does not wait while there is more.</summary>
     public void DrainWorkItems()
     {
         int drained = 0;
-        while (_queue.TryDequeue(out var work))
+        LastDrainedCount = 0;
+        for (DirectSend? send = Interlocked.Exchange(ref _finishedSends, null); send != null; drained++)
+        {
+            DirectSend? next = send.NextFinished;
+            try
+            {
+                send.Complete();
+            }
+            catch
+            {
+                // The others must not be forgotten.
+                for (send = next; send != null; send = next)
+                {
+                    next = send.NextFinished;
+                    Link(send);
+                }
+                throw;
+            }
+            send = next;
+        }
+        while (drained < MaxDrained && _queue.TryDequeue(out var work))
         {
             work.Callback(work.State);
             drained++;

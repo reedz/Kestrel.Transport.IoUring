@@ -158,38 +158,22 @@ public class RingEnterBudgetTests
     }
 
     [Fact]
-    public void LargeSends_AreLeftToOtherThreads_BeyondTheLimitOfOneSubmission()
+    public void SubmissionTheKernelDidNotTake_StillCountsAsStaged()
     {
         if (!Ring.IsSupported) return;
-        using var ring = new Ring(8) { SendLimit = 300_000 };
-
-        ring.TryBeginDirectSend(200_000).Should().BeFalse();
-        ring.TryBeginDirectSend(200_000).Should().BeTrue("this submission has enough to do");
-        ring.TryBeginDirectSend(90_000).Should().BeFalse("it still fits");
-        ring.TryBeginDirectSend(50_000).Should().BeTrue();
-        ring.TryBeginDirectSend(16_000).Should().BeFalse("handing it over would take longer");
-        ring.OutstandingOperations.Should().Be(2, "teardown has to wait for them");
-
+        bool busy = true;
+        using var ring = new Ring(8, 0, (_, toSubmit, _, _) => busy
+            ? Ring.EnterInvocationResult.Failure(IoUringConstants.EBUSY)
+            : Ring.EnterInvocationResult.Success((int)toSubmit));
         StageNops(ring, 1);
-        ring.Submit();
-        ring.TryBeginDirectSend(200_000).Should().BeFalse("the next submission starts anew");
-        ring.EndDirectSend();
-        ring.EndDirectSend();
-        while (ring.TryPeekCompletion(out _)) ring.AdvanceCompletion();
-        ring.OutstandingOperations.Should().Be(0);
-    }
-
-    [Fact]
-    public void SubmissionTheKernelDidNotTake_StillCountsForTheNext()
-    {
-        if (!Ring.IsSupported) return;
-        using var ring = new Ring(8, 0, static (_, _, _, _) => Ring.EnterInvocationResult.Failure(IoUringConstants.EBUSY)) { SendLimit = 300_000 };
-        StageNops(ring, 1);
-        ring.TryBeginDirectSend(200_000).Should().BeFalse();
+        ring.StagedSendBytes = 200_000;
 
         ring.Submit();
+        ring.StagedSendBytes.Should().Be(200_000);
 
-        ring.TryBeginDirectSend(200_000).Should().BeTrue();
+        busy = false;
+        ring.Submit();
+        ring.StagedSendBytes.Should().Be(0);
     }
 
     [Theory]

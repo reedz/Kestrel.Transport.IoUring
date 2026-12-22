@@ -20,7 +20,7 @@ namespace Kestrel.Transport.IoUring.Transport;
 /// One accepted connection. docs/LIFECYCLE.md is the contract: who owns each pipe end, how receiving and sending end, and
 /// what a shutdown does. Members are for the ring's owner (the IO loop thread) unless they say otherwise.
 /// </summary>
-internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<int>, IThreadPoolWorkItem,
+internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<int>,
     IConnectionIdFeature,
     IConnectionTransportFeature,
     IConnectionItemsFeature,
@@ -68,7 +68,6 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     private readonly ILogger _logger;
     private readonly int _receiveBufferSize;
     private readonly MemoryPool<byte>? _memoryPool;
-    private readonly IoUringPipeScheduler _transportScheduler;
     private readonly ReceiveBudget _receiveBudget;
     private readonly bool _finOnError;
     private readonly Pipe _inputPipe;
@@ -134,7 +133,8 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         long? maxWriteBufferSize = 64 * 1024,
         MemoryPool<byte>? memoryPool = null,
         ReceiveBudget? receiveBudget = null,
-        bool finOnError = false)
+        bool finOnError = false,
+        DirectSends? directSends = null)
     {
         _connectionId = connectionId;
         _socketFd = socketFd;
@@ -144,7 +144,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         _receiveBufferSize = receiveBufferSize;
         _memoryPool = memoryPool;
         _receiveBudget = receiveBudget ?? ReceiveBudget.Shared;
-        _transportScheduler = transportScheduler;
+        _directSends = directSends;
         _finOnError = finOnError;
         _maxPendingRecvBytes = (int)Math.Min(
             int.MaxValue,
@@ -222,7 +222,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     internal bool ShutdownApplied { get; private set; }
 
     /// <summary>Nothing may be sent or delivered any more, even if the owner has yet to end the TCP connection. Any thread.</summary>
-    private bool IsShutDown => Volatile.Read(ref _shutdown) != null;
+    internal bool IsShutDown => Volatile.Read(ref _shutdown) != null;
 
     /// <summary>The recorded shutdown resets the peer rather than finishing the stream.</summary>
     internal bool ShutdownResets => Volatile.Read(ref _shutdown)?.Reset == true;
@@ -265,6 +265,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
             return;
         _outputPipe.Reader.CancelPendingRead();
         ResumeSendRetry();
+        _directSend?.TryTakeBack();
     }
 
     /// <summary>
@@ -840,47 +841,21 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     /// True while another thread sends, which knows the socket only by the number of its descriptor. It must not be closed until then: the
     /// number could be given to something else.
     /// </summary>
-    internal bool SendNeedsDescriptor => HasSendInFlight && _sendsDirectly;
-    private bool _sendsDirectly;
-    private int _directSendLength; // negative: the message of a gather send
-    private int _directSendResult;
+    internal bool SendNeedsDescriptor => _directSend is { IsOpen: true };
+    private readonly DirectSends? _directSends;
+    private DirectSend? _directSend;
 
-    // Test seam: invoked on the other thread before it sends. Null in production.
-    internal static Action? DirectSendStartingForTests { get; set; }
-
-    /// <summary>
-    /// Another thread sends what has been prepared, as SocketTransport does. To this connection it is a send in flight like any other:
-    /// nothing else is sent, and neither the memory nor the descriptor is released, before the owner has been told the result.
-    /// </summary>
-    private void SendDirectly(int length, bool gather)
+    /// <summary>Offers the prepared send to other threads if the ring has enough to send already.</summary>
+    private unsafe bool TrySendDirectly(int length, bool gather)
     {
-        _directSendLength = gather ? -1 : length;
-        try
-        {
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
-        }
-        catch
-        {
-            _ring.EndDirectSend();
-            throw;
-        }
-        _sendsDirectly = true;
+        if (_directSends?.ShouldOffer(length) != true)
+            return false;
+
+        _directSend ??= new DirectSend(this, _socketFd, _directSends);
+        if (!(gather ? _directSend.TryOffer((void*)_gatherBlockPtr, -1) : _directSend.TryOffer(_sendHandle.Pointer, length)))
+            return false;
         HasSendInFlight = true;
-    }
-
-    unsafe void IThreadPoolWorkItem.Execute()
-    {
-        DirectSendStartingForTests?.Invoke();
-        void* data = _directSendLength < 0 ? (void*)_gatherBlockPtr : _sendHandle.Pointer;
-        _directSendResult = Libc.SendWithoutWaiting(_socketFd, data, _directSendLength);
-        _transportScheduler.Schedule(
-            static state =>
-            {
-                var connection = (IoUringConnection)state!;
-                connection._ring.EndDirectSend();
-                connection.CompleteSend(connection._directSendResult);
-            },
-            this);
+        return true;
     }
 
     /// <summary>True after the output-pipe send loop has stopped and cannot submit more sends.</summary>
@@ -978,14 +953,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
                     if (IsShutDown)
                         break;
                     // Only the ring can wait until the socket takes more.
-                    bool direct = !socketFull && _ring.TryBeginDirectSend(length);
-                    if (direct)
+                    if (socketFull || !TrySendDirectly(length, gather))
                     {
-                        SendDirectly(length, gather);
-                    }
-                    else
-                    {
-                        while (!(gather ? TrySubmitPreparedSendMsg() : TrySubmitPreparedSend(length)) && !IsShutDown)
+                        while (!(gather ? TrySubmitPreparedSendMsg(length) : TrySubmitPreparedSend(length)) && !IsShutDown)
                         {
                             await WaitForSqSpace().ConfigureAwait(false);
                             if (IsShutDown)
@@ -996,7 +966,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
                         break;
 
                     int count = await WaitForSendCompletion().ConfigureAwait(false);
-                    socketFull = direct && count < length;
+                    socketFull = count < length;
                     if (count > 0)
                     {
                         sent += count;
@@ -1110,7 +1080,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         return !IsShutDown && _ring.TryGetSqe(out sqe);
     }
 
-    private unsafe bool TrySubmitPreparedSendMsg()
+    private unsafe bool TrySubmitPreparedSendMsg(int length)
     {
         if (!TryGetSendSqe(out IoUringSqe* sqe))
             return false;
@@ -1122,7 +1092,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         sqe->OpFlags = IoUringConstants.MSG_NOSIGNAL;
         sqe->IoPrio = 0;
         sqe->UserData = EncodeUserData(_connectionId, WireGeneration, OpType.Send);
-        _sendsDirectly = false;
+        _ring.StagedSendBytes += length;
         HasSendInFlight = true;
         return true;
     }
@@ -1139,7 +1109,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         sqe->OpFlags = IoUringConstants.MSG_NOSIGNAL;
         sqe->IoPrio = 0;
         sqe->UserData = EncodeUserData(_connectionId, WireGeneration, OpType.Send);
-        _sendsDirectly = false;
+        _ring.StagedSendBytes += length;
         HasSendInFlight = true;
         return true;
     }
