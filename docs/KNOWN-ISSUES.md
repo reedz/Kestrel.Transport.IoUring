@@ -1,6 +1,6 @@
 # Known issues
 
-Findings from the cross-verified reviews of the 2.4.0 work that are **not fixed**, so nobody has to
+Findings from the reviews of the 2.4.0 and 3.0.0 work that are **not fixed**, so nobody has to
 rediscover them. Fixed items are in the commit history; this list is only what remains. "Reproduced" means a test or
 probe showed it; otherwise it was established by independent source reviews.
 
@@ -9,7 +9,8 @@ probe showed it; otherwise it was established by independent source reviews.
 * **Quarantine is a deliberate leak.** If disposal cannot show within 5 seconds that the kernel has finished every
   request of a ring (a request that never ends, a lost completion, or an IO loop that does not stop), the listener,
   its ring, mappings, provided buffers and the connections' pinned memory are kept for the rest of the process
-  rather than released while the kernel might still write into them. The leak is bounded per affected ring but
+  rather than released while the kernel might still write into them. Received data that was waiting for an application stays counted
+  in the process-wide receive limit, because it stays in memory. The leak is bounded per affected ring but
   accumulates if it keeps happening; it is logged as an error and counted (`IoUringQuarantine`). Not observed outside
   tests that force it.
 * **Deferred recv EOF is not observable while the input pipe is paused (parity, not a regression).** A peer FIN that

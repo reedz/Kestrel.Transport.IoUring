@@ -248,7 +248,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
 
         ShutdownApplied = true;
         ShutdownInfo shutdown = Volatile.Read(ref _shutdown)!;
-        _logger.LogDebug("Connection {ConnectionId} sends {Kind}: {Reason}", ConnectionId, shutdown.Reset ? "RST" : "FIN", shutdown.Reason.Message);
+        // The reason is the application's: only the logger may touch it, which contains what it throws.
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug("Connection {ConnectionId} sends {Kind}: {Reason}", ConnectionId, shutdown.Reset ? "RST" : "FIN", shutdown.Reason);
         if (!shutdown.Reset || !TryDisconnect())
             ShutdownSocket();
 
@@ -314,9 +316,11 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     /// <summary>The input writer is completed; whatever still arrives is discarded.</summary>
     internal bool ReceiveEnded { get; private set; }
 
+    /// <summary>More data may be received: receiving has neither ended nor paused.</summary>
+    internal bool WantsReceive => !ReceiveEnded && !ShutdownApplied && !RecvRearmPending && !ReceiveEofPending;
+
     /// <summary>The single condition for arming a receive.</summary>
-    internal bool CanArmReceive =>
-        !ReceiveEnded && !ShutdownApplied && !HasRecvInFlight && !RecvCancelPending && !RecvRearmPending && !ReceiveEofPending;
+    internal bool CanArmReceive => WantsReceive && !HasRecvInFlight && !RecvCancelPending;
 
     // Receiving ends as soon as the cancelled flush has settled.
     private bool _receiveStopping;
@@ -440,10 +444,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
             return RecvOutcome.Shutdown;
         }
 
-        byte[] copy;
         try
         {
-            copy = data.ToArray();
+            (_pendingRecvData ??= new Queue<byte[]>()).Enqueue(data.ToArray());
         }
         catch
         {
@@ -451,13 +454,16 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
             throw;
         }
 
-        (_pendingRecvData ??= new Queue<byte[]>()).Enqueue(copy);
-        _pendingRecvBytes += copy.Length;
+        _pendingRecvBytes += data.Length;
         return RecvOutcome.Deferred;
     }
 
     private RecvOutcome WriteAndFlush(ReadOnlySpan<byte> data)
     {
+        // The application may have aborted in response to the data before this.
+        if (Volatile.Read(ref _shutdown) != null)
+            return RecvOutcome.Shutdown;
+
         ValueTask<FlushResult> flush;
         try
         {
@@ -621,8 +627,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
 
     private readonly CancellationTokenSource _connectionClosedCts = new();
     private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    // DisposeAsync waits for two things: the socket is reclaimed, and the ConnectionClosed callbacks have returned.
-    private int _endsOutstanding = 2;
+    // DisposeAsync waits for three things: the application's pipe ends are completed, the socket is reclaimed, and the
+    // ConnectionClosed callbacks have returned.
+    private int _endsOutstanding = 3;
     private int _closedSignaled;
     private int _finalized;
     private int _abandoned;
@@ -681,8 +688,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _originalTransport.Input.Complete();
-            _originalTransport.Output.Complete();
+            try { _originalTransport.Input.Complete(); } catch (Exception ex) { LogCleanupFailure(ex); }
+            try { _originalTransport.Output.Complete(); } catch (Exception ex) { LogCleanupFailure(ex); }
+            CompleteOneEnd();
         }
 
         return new ValueTask(_ended.Task);
@@ -719,16 +727,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
             return;
 
         RecordShutdown(new ConnectionAbortedException("Transport is shutting down."));
-        // First: the rest can run application code, which may wait for DisposeAsync.
-        MarkFinalized();
-        ThreadPool.UnsafeQueueUserWorkItem(
-            static connection =>
-            {
-                connection.CompleteInput(null);
-                try { connection._outputPipe.Writer.CancelPendingFlush(); } catch (Exception ex) { connection.LogCleanupFailure(ex); }
-            },
-            this,
-            preferLocal: false);
+        ReleaseApplication(static connection => connection.CompleteInput(null));
     }
 
     /// <summary>
@@ -736,15 +735,26 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     /// </summary>
     internal void AbandonWhileLoopIsWedged()
     {
+        ReleaseApplication(static connection => connection._inputPipe.Reader.CancelPendingRead());
+    }
+
+    /// <summary>
+    /// Ends every wait of the application: for DisposeAsync, ConnectionClosed, a read and a flush. Waking one can run application
+    /// code that waits for another, so none of them may be behind that code.
+    /// </summary>
+    private void ReleaseApplication(Action<IoUringConnection> endRead)
+    {
         MarkFinalized();
-        ThreadPool.UnsafeQueueUserWorkItem(
-            static connection =>
+        SignalConnectionClosed();
+        Queue(endRead);
+        Queue(static connection => connection._outputPipe.Writer.CancelPendingFlush());
+
+        void Queue(Action<IoUringConnection> step) => ThreadPool.UnsafeQueueUserWorkItem(
+            static state =>
             {
-                try { connection._inputPipe.Reader.CancelPendingRead(); } catch (Exception ex) { connection.LogCleanupFailure(ex); }
-                try { connection._outputPipe.Writer.CancelPendingFlush(); } catch (Exception ex) { connection.LogCleanupFailure(ex); }
-                connection.SignalConnectionClosed();
+                try { state.step(state.connection); } catch (Exception ex) { state.connection.LogCleanupFailure(ex); }
             },
-            this,
+            (connection: this, step),
             preferLocal: false);
     }
 
@@ -990,6 +1000,8 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
                 _gatherBlockPtr = (nint)pointer;
         }
 
+        // Before the first pin: whatever fails after one has to find it there.
+        _gatherPins ??= new List<MemoryHandle>(MaxGatherSegments);
         byte* block = (byte*)_gatherBlockPtr;
         var iov = (IoUringIoVec*)(block + MsgHdrSize);
         int count = 0;
@@ -1002,7 +1014,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
                 break;
 
             MemoryHandle pin = segment.Pin();
-            (_gatherPins ??= new List<MemoryHandle>(MaxGatherSegments)).Add(pin);
+            _gatherPins.Add(pin);
             iov[count].Base = (nint)pin.Pointer;
             iov[count].Len = (nuint)segment.Length;
             total += segment.Length;
@@ -1059,20 +1071,20 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     /// <summary>Disposes the current SEND pin (if any) and records diagnostic counters.</summary>
     private unsafe void DisposeSendPin()
     {
-        if (_sendHandle.Pointer != null)
-        {
-            _sendHandle.Dispose();
-            SendDiagnostics.OnPinDispose(_sendPinStartTs, _sendPinByteLen);
-        }
-        if (_gatherPins is { Count: > 0 })
-        {
-            foreach (MemoryHandle pin in _gatherPins)
-                pin.Dispose();
-            _gatherPins.Clear();
-        }
+        // Forgotten before it is released: should that throw, it must not happen a second time.
+        MemoryHandle handle = _sendHandle;
         _sendHandle = default;
-        _sendPinStartTs = 0;
-        _sendPinByteLen = 0;
+        if (handle.Pointer != null)
+        {
+            SendDiagnostics.OnPinDispose(_sendPinStartTs, _sendPinByteLen);
+            handle.Dispose();
+        }
+        while (_gatherPins is { Count: > 0 })
+        {
+            handle = _gatherPins[^1];
+            _gatherPins.RemoveAt(_gatherPins.Count - 1);
+            handle.Dispose();
+        }
     }
 
     private sealed class DuplexPipe(PipeReader reader, PipeWriter writer) : IDuplexPipe

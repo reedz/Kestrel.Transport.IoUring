@@ -22,10 +22,15 @@ internal sealed class ReceiveBudget(long limit)
 
     public bool TryReserve(int bytes)
     {
-        if (Interlocked.Add(ref _used, bytes) <= Limit)
-            return true;
-
-        Release(bytes);
+        // Never above the limit, not even for a moment: that would make a request of another ring fail that fits.
+        long used = Volatile.Read(ref _used);
+        while (used + bytes <= Limit)
+        {
+            long seen = Interlocked.CompareExchange(ref _used, used + bytes, used);
+            if (seen == used)
+                return true;
+            used = seen;
+        }
         return false;
     }
 

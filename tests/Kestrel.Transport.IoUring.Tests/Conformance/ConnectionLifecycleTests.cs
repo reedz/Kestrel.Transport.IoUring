@@ -66,6 +66,31 @@ public class ConnectionLifecycleTests
         (await PeerDrainAsync(client)).Should().Be((Data.Length, false), "the response is delivered after the peer half-closed");
     }
 
+    [Fact]
+    public async Task NoDataIsDeliveredAfterAbort()
+    {
+        // Inline, so that the application aborts while further completions with data are waiting behind the current one.
+        if (Skips(TransportKind.Inline)) return;
+        await using var t = await StartAsync(TransportKind.Inline);
+        for (int round = 0; round < 50; round++)
+        {
+            var (client, server) = await t.ConnectPairAsync();
+            Task<(long Bytes, Exception? Error)> app = Task.Run(async () =>
+            {
+                var first = await server.Transport.Input.ReadAsync().ConfigureAwait(false);
+                server.Transport.Input.AdvanceTo(first.Buffer.End);
+                server.Abort(new ConnectionAbortedException("test"));
+                return await DrainAsync(server).ConfigureAwait(false);
+            });
+            await client.SendAsync(new byte[32 * 1024]);
+
+            var (bytes, error) = await app.WaitAsync(Limit);
+            bytes.Should().Be(0);
+            error.Should().BeOfType<ConnectionAbortedException>();
+            await server.DisposeAsync().AsTask().WaitAsync(Limit);
+        }
+    }
+
     [Theory, MemberData(nameof(All), MemberType = typeof(TransportHarness))]
     public async Task PeerReset_EndsInputWithConnectionResetException(TransportKind kind)
     {

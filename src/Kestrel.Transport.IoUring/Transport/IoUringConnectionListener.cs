@@ -1572,6 +1572,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 break;
             case IoUringConnection.OpType.Cancel:
                 conn.RecvCancelPending = false;
+                // Not found, yet not finished either: it was not cancellable at that moment.
+                if (cqe.Res < 0 && conn.HasRecvInFlight && !conn.WantsReceive)
+                    CancelReceive(conn);
                 ArmReceive(conn);
                 TryFinalize(conn);
                 break;
@@ -1742,9 +1745,10 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 memoryPool: _memoryPool,
                 receiveBudget: _options.ReceiveBudget,
                 finOnError: _options.FinOnError);
+            // First, because ending the connection needs them.
+            created.InitializeIoCallbacks(RequestRecvResubmit, RequestSendRetry, RequestShutdown, sendLoopEnded: OnReceiveEnded);
             SetConnection(slot, created);
             conn = created;
-            conn.InitializeIoCallbacks(RequestRecvResubmit, RequestSendRetry, RequestShutdown, sendLoopEnded: OnReceiveEnded);
             conn.StartSendLoop();
             ArmReceive(conn);
             DeliverAccepted(conn);
@@ -2036,8 +2040,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
 
     private async Task DisposeCoreAsync()
     {
-        // The lock is only held for the synchronous part of the first call: get out of it before doing anything.
-        await Task.Yield();
+        // The lock is only held for the synchronous part of the first call: get out of it before doing anything. Not back to
+        // the caller's synchronization context, which may be waiting for this (rollback of a failed bind).
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
 
         // Every wait below is bounded: an accept shutdown or a drain that cannot finish must not hang the host.
         using (var unbindTimeout = new CancellationTokenSource(ShutdownStepTimeout))
@@ -2087,20 +2092,11 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         }
         else
         {
-            // No loop ever owned the ring, so this thread does (requests may have been prepared by Bind).
-            _ring.TakeOwnership();
+            // Only the loop submits, so the kernel has seen no request. What Bind prepared must never be submitted: it names
+            // descriptors that are closed by now.
+            _cts.Cancel();
             _connectionsDrained.TrySetResult();
-            TeardownOutcome outcome;
-            try
-            {
-                outcome = DrainKernelOperations() ? TeardownOutcome.Quiesced : TeardownOutcome.Quarantined;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Draining the io_uring ring during shutdown failed.");
-                outcome = TeardownOutcome.Quarantined;
-            }
-            Volatile.Write(ref _teardownOutcome, (int)outcome);
+            Volatile.Write(ref _teardownOutcome, (int)TeardownOutcome.Quiesced);
             _ioLoopStopped.TrySetResult();
             loopStopped = true;
         }
@@ -2191,6 +2187,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             "still use are quarantined for the rest of the process.",
             EndPoint);
 
+        // Continuations the loop had taken out of their pipes, but not handed over yet.
+        _applicationBatches?.DetachLoop();
         // Array element reads are safe while the owner runs, and this only wakes the application's own waits.
         foreach (var conn in _connectionSlots)
             conn?.AbandonWhileLoopIsWedged();
@@ -2225,22 +2223,31 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             outstanding,
             connections.Count);
 
-        // Normally done by the loop when it ended; covers a ring whose loop never ran.
+        // Normally done by the loop when it ended.
         ListenerDisposeCleanup.RunIsolatedPerItem(
             connections,
             "connection abandon",
             RunDisposeCleanupStep,
             static conn => conn.AbandonAfterFailedTeardown());
 
-        // A kernel request holds its own reference to the socket, so closing our descriptor is memory-safe.
-        ListenerDisposeCleanup.RunIsolatedPerItem(
-            connections,
-            "connection close",
-            RunDisposeCleanupStep,
-            static conn => conn.CloseSocketFd());
-        ReleaseListenSocket(unregisterFixedFile: false);
+        // A request the kernel has taken holds its own reference to the socket, so closing our descriptor is safe. A poll thread
+        // may still take one, and would look the descriptor's number up only then: those stay open. The connections are
+        // reset already.
+        if (_ring.UsesSqPollThread)
+        {
+            StopListening();
+        }
+        else
+        {
+            ListenerDisposeCleanup.RunIsolatedPerItem(
+                connections,
+                "connection close",
+                RunDisposeCleanupStep,
+                static conn => conn.CloseSocketFd());
+            ReleaseListenSocket(unregisterFixedFile: false);
+        }
 
-        // Normally already returned by the loop when it ended; covers a ring whose loop never ran.
+        // Normally already returned by the loop when it ended.
         ReleaseResidualAccounting();
 
         RunDisposeCleanupStep("send diagnostics timer dispose", () => _diagTimer?.Dispose());

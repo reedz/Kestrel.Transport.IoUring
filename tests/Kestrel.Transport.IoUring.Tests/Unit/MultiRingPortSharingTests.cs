@@ -280,6 +280,39 @@ public class MultiRingPortSharingTests
     }
 
     [Fact]
+    public async Task BuildRollback_DoesNotNeedTheCallersSynchronizationContext()
+    {
+        if (!Ring.IsSupported) return;
+
+        int created = 0;
+        IoUringMultiListener.WorkerCreatedForTests = ring =>
+        {
+            if (++created == 2)
+                ring.LoopActivatedInBindForTests = () => throw new InvalidOperationException("injected bind failure");
+        };
+        try
+        {
+            Func<Task> bind = () => Task.Run(() =>
+            {
+                // Like a UI thread that waits for the bind: what is posted to it does not run.
+                SynchronizationContext.SetSynchronizationContext(new BlockedContext());
+                try { return BindAsync(reusePort: true); }
+                finally { SynchronizationContext.SetSynchronizationContext(null); }
+            }).WaitAsync(Limit);
+            (await bind.Should().ThrowAsync<Exception>()).Which.Should().NotBeOfType<TimeoutException>();
+        }
+        finally
+        {
+            IoUringMultiListener.WorkerCreatedForTests = null;
+        }
+    }
+
+    private sealed class BlockedContext : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback callback, object? state) { }
+    }
+
+    [Fact]
     public async Task ReusePortDefault_GivesEachRingItsOwnSocket_WhichOtherSocketsOfTheUserCanJoin()
     {
         if (!Ring.IsSupported) return;

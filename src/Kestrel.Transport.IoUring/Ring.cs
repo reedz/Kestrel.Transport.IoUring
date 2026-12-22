@@ -496,7 +496,7 @@ public sealed class Ring : IDisposable
     private bool HasNodropOverflowBacklog =>
         SupportsNodropOverflowMaterialization && _sq.HasOverflowBacklog;
 
-    private bool UsesSqPollThread => (SetupFlags & IoUringConstants.IORING_SETUP_SQPOLL) != 0;
+    internal bool UsesSqPollThread => (SetupFlags & IoUringConstants.IORING_SETUP_SQPOLL) != 0;
 
     /// <summary>
     /// SQPOLL: the tail store published by Flush must be visible before IORING_SQ_NEED_WAKEUP is read, or the poll

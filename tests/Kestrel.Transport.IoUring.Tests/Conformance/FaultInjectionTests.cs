@@ -121,6 +121,49 @@ public class FaultInjectionTests
         pool.Outstanding.Should().Be(0);
     }
 
+    [Theory, MemberData(nameof(IoUring), MemberType = typeof(TransportHarness))]
+    public async Task UnpinThatFails_ReleasesEveryPinOnce(TransportKind kind)
+    {
+        if (Skips(kind)) return;
+        var pool = new FaultyPool();
+        await using var t = await StartAsync(kind, customPool: pool);
+        var (client, server) = await t.ConnectPairAsync();
+
+        pool.UnpinFailures = 1;
+        for (int round = 0; round < 3; round++)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                server.Transport.Output.GetSpan(4096)[..4096].Clear();
+                server.Transport.Output.Advance(4096);
+            }
+            await server.Transport.Output.FlushAsync().AsTask().WaitAsync(Limit);
+        }
+
+        await server.DisposeAsync().AsTask().WaitAsync(Limit);
+        (await PeerDrainAsync(client)).Should().Be((3 * 4 * 4096, false));
+        pool.Pinned.Should().Be(0);
+        pool.Outstanding.Should().Be(0);
+    }
+
+    [Theory, MemberData(nameof(IoUring), MemberType = typeof(TransportHarness))]
+    public async Task ShutdownReasonThatCannotBeLogged_StillShutsDown(TransportKind kind)
+    {
+        if (Skips(kind)) return;
+        await using var t = await StartAsync(kind, loggerFactory: new ThrowingLoggerFactory());
+        var (client, server) = await t.ConnectPairAsync();
+
+        server.Transport.Output.Complete(new UnprintableException());
+
+        (await PeerDrainAsync(client)).Reset.Should().BeTrue();
+        await server.DisposeAsync().AsTask().WaitAsync(Limit);
+    }
+
+    private sealed class UnprintableException : Exception
+    {
+        public override string Message => throw new InvalidOperationException("no message");
+    }
+
     private static async Task EchoAsync(Socket client, ConnectionContext server)
     {
         await client.SendAsync(Data);
@@ -174,11 +217,15 @@ public class FaultInjectionTests
         private int _outstanding;
         private int _pinned;
         private int _pinsUntilFailure;
+        private int _unpinFailures;
 
         public bool FailRent { get; set; }
 
         /// <summary>The n-th pin from now on fails, and so does every later one. 0: none.</summary>
         public int PinsUntilFailure { set => Volatile.Write(ref _pinsUntilFailure, value); }
+
+        /// <summary>So many releases of a pin throw, after having released it.</summary>
+        public int UnpinFailures { set => Volatile.Write(ref _unpinFailures, value); }
 
         public int Outstanding => Volatile.Read(ref _outstanding);
 
@@ -213,7 +260,12 @@ public class FaultInjectionTests
                 return new MemoryHandle((void*)Marshal.UnsafeAddrOfPinnedArrayElement(_data, elementIndex), pinnable: this);
             }
 
-            public override void Unpin() => Interlocked.Decrement(ref pool._pinned);
+            public override void Unpin()
+            {
+                Interlocked.Decrement(ref pool._pinned);
+                if (Interlocked.Decrement(ref pool._unpinFailures) >= 0)
+                    throw new InvalidOperationException("injected unpin failure");
+            }
 
             protected override void Dispose(bool disposing) => Interlocked.Decrement(ref pool._outstanding);
         }

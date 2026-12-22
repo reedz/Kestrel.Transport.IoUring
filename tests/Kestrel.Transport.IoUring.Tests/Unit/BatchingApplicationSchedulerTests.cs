@@ -58,6 +58,55 @@ public class BatchingApplicationSchedulerTests
     }
 
     [Fact]
+    public async Task ItemsHeldBackByAStuckLoop_AreHandedOverByAnotherThread()
+    {
+        var scheduler = new BatchingApplicationScheduler();
+        using var scheduled = new ManualResetEventSlim();
+        using var ran = new ManualResetEventSlim();
+        Task loop = OnLoopThread(scheduler, () =>
+        {
+            scheduler.Schedule(_ => ran.Set(), null);
+            scheduled.Set();
+            ran.Wait(Limit); // stuck before its flush
+        });
+        scheduled.Wait(Limit);
+
+        scheduler.DetachLoop();
+
+        ran.Wait(TimeSpan.FromSeconds(5)).Should().BeTrue();
+        await loop;
+    }
+
+    [Fact]
+    public void ContextChangedByAnAsyncLocalHandler_DoesNotReachTheNextItem()
+    {
+        var scheduler = new BatchingApplicationScheduler();
+        var second = new AsyncLocal<int>();
+        var first = new AsyncLocal<int>(change =>
+        {
+            if (change.ThreadContextChanged && change.CurrentValue == 0)
+                second.Value = 1;
+        });
+        int leaks = 0;
+        using var done = new CountdownEvent(200);
+        for (int i = 0; i < 200; i++)
+        {
+            scheduler.Schedule(
+                _ =>
+                {
+                    if (second.Value != 0)
+                        Interlocked.Increment(ref leaks);
+                    first.Value = 1;
+                    done.Signal();
+                },
+                null);
+        }
+
+        done.Wait(Limit).Should().BeTrue();
+        leaks.Should().Be(0);
+    }
+
+    [Fact]
     public void ContextOfOneItem_DoesNotReachTheNext()
     {
         var scheduler = new BatchingApplicationScheduler();

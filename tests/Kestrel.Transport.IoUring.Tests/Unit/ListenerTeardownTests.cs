@@ -213,12 +213,6 @@ public class ListenerTeardownTests
         {
             await client.ConnectAsync((IPEndPoint)listener.EndPoint);
             var connection = (await listener.AcceptAsync().AsTask().WaitAsync(Limit))!;
-            // Off the test's thread: a continuation that runs inline must not be able to block the disposal either.
-            Task read = Task.Run(async () =>
-            {
-                try { await connection.Transport.Input.ReadAsync(); }
-                catch (Microsoft.AspNetCore.Connections.ConnectionAbortedException) { }
-            });
             Task write = Task.Run(async () =>
             {
                 while (true)
@@ -227,6 +221,15 @@ public class ListenerTeardownTests
                     if (flush.IsCanceled || flush.IsCompleted)
                         return;
                 }
+            });
+            // Off the test's thread: a continuation that runs inline must not be able to block the disposal either. Nor may
+            // anything it waits for be signalled only after it.
+            Task read = Task.Run(async () =>
+            {
+                try { await connection.Transport.Input.ReadAsync(); }
+                catch (Microsoft.AspNetCore.Connections.ConnectionAbortedException) { }
+                connection.ConnectionClosed.WaitHandle.WaitOne(Limit).Should().BeTrue("the connection is closed");
+                write.Wait(Limit).Should().BeTrue("the paused flush is woken");
             });
             await Task.Delay(300); // the peer does not read: the output is paused with a send in flight
             write.IsCompleted.Should().BeFalse();

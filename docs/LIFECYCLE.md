@@ -22,7 +22,7 @@ observe is the same.
 | Send pins, gather block | kernel while a send is in flight | after that send's final completion |
 | Provided receive buffer | kernel, then transport | recycled once per completion that carries one |
 | Socket descriptor | transport | closed by the owner at finalization, after every request on it has completed |
-| Socket given to the app (`IConnectionSocketFeature`) | transport; a cached close-on-exec duplicate, created on first use under the lock that retires the descriptor | disposed at finalization, off the owner; later access throws `ObjectDisposedException` |
+| Socket given to the app (`IConnectionSocketFeature`) | transport; a cached close-on-exec duplicate, created on first use under the lock that retires the descriptor | disposed at finalization, off the owner. Later the feature returns that disposed socket, as with sockets, or throws `ObjectDisposedException` if it was never used |
 | Pipe pool | listener | after every connection is finalized; never in quarantine. As with sockets, an application that outlives its listener may get `ObjectDisposedException` for new memory; returning blocks always works |
 
 **O1.** The transport never completes, advances or reads an app-side end. Completing one from another thread returns

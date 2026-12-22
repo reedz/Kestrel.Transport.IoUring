@@ -23,11 +23,13 @@ internal sealed class BatchingApplicationScheduler : PipeScheduler, IThreadPoolW
     /// <summary>From now on, what the calling thread schedules waits for its next <see cref="Flush"/>.</summary>
     public void AttachLoop() => Volatile.Write(ref _loopThreadId, Environment.CurrentManagedThreadId);
 
-    /// <summary>Hands over what is waiting; later items are handed over at once.</summary>
+    /// <summary>
+    /// Any thread: the loop has ended or is stuck. Hands over whatever it still held back; later items are handed over at once.
+    /// </summary>
     public void DetachLoop()
     {
         Volatile.Write(ref _loopThreadId, 0);
-        Flush();
+        EnsureWorker();
     }
 
     public override void Schedule(Action<object?> action, object? state)
@@ -76,6 +78,9 @@ internal sealed class BatchingApplicationScheduler : PipeScheduler, IThreadPoolW
             if (SynchronizationContext.Current != null)
                 SynchronizationContext.SetSynchronizationContext(null);
         }
-        while (Environment.TickCount64 - started < QuantumMilliseconds && _items.TryDequeue(out item));
+        // A handler for AsyncLocal changes can make the restored context dirty again; the pool cleans up after that too.
+        while (ReferenceEquals(ExecutionContext.Capture(), clean) &&
+            Environment.TickCount64 - started < QuantumMilliseconds &&
+            _items.TryDequeue(out item));
     }
 }
