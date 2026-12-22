@@ -1,125 +1,157 @@
 ---- MODULE SchedulerWake ----
 EXTENDS Naturals, FiniteSets
 
-\* Scope / traceability: why the pipe scheduler clears its wake signal with a full
-\* fence.
+\* Scope / traceability: why both sides of the pipe scheduler's wake-up protocol
+\* need a full fence.
 \*   - src/Kestrel.Transport.IoUring/Transport/IoUringPipeScheduler.cs
-\*     (Schedule, DrainWorkItems, HasWork)
+\*     (Schedule, TryPark, Unpark, DrainWorkItems)
 \*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs
-\*     (RunIoLoop: drain, check HasWork, wait in the kernel; the eventfd wakes it)
+\*     (RunIoLoop, WaitForCompletions; the eventfd wakes the loop)
 \*
-\* A producer enqueues, then exchanges _signalPending with 1 and writes the
-\* eventfd only if it was 0. The ring's thread clears the signal, drains, and
-\* parks if nothing is left. If the clear can become visible after the drain has
-\* read the queue (FullFence = FALSE, a release store), a producer in between
-\* still sees 1, skips its wake, and the item waits in a parked loop.
+\* The loop drains, announces that it is about to wait (_parked = 1), looks at the
+\* queue once more and waits only if it is empty. A producer enqueues, then looks at
+\* the announcement; if it is set, it exchanges it with 0, and whoever took the 1
+\* writes the eventfd. Each side writes one variable and then reads the other's. If
+\* either write can become visible after the read that follows it (a store buffer,
+\* LoopFence or ProducerFence = FALSE), both can miss each other: the loop waits
+\* with an item in the queue and nobody wakes it.
 \*
-\* Abstractions: the delayed store is one buffered write that becomes visible at
-\* any later moment, at the latest with the thread's next interlocked operation
-\* (what x86 does).
-\* Every other access is sequentially consistent (the producers' exchange is a
-\* full fence; Listener.tla assumes the same of every access). The eventfd is a
-\* flag. Each producer schedules one item.
+\* Abstractions: a delayed store is one buffered write that becomes visible at any
+\* later moment, at the latest with the thread's next interlocked operation. Other
+\* accesses are sequentially consistent. The eventfd is a flag. The loop may also be
+\* woken by a completion at any time. Each producer schedules one item. What the
+\* loop's own thread schedules needs no wake-up and is not modelled.
 
 CONSTANTS
     Producers,
-    FullFence
+    LoopFence,
+    ProducerFence
 
-ASSUME FullFence \in BOOLEAN
+ASSUME
+    /\ LoopFence \in BOOLEAN
+    /\ ProducerFence \in BOOLEAN
 
 VARIABLES
-    items,     \* enqueued and not executed
-    signal,    \* _signalPending
-    clearing,  \* the loop's store of 0 is not visible yet
-    eventfd,   \* a wake was written and not read
-    loop,      \* "clear", "drain", "parked"
-    producer   \* "enqueue", "exchange", "wake", "done"
+    items,       \* enqueued, visible to the loop, and not executed
+    buffered,    \* enqueued, but the store is not visible yet
+    parked,      \* _parked
+    announcing,  \* the loop's store of 1 is not visible yet
+    eventfd,     \* a wake was written and not read
+    loop,        \* "drain", "look", "waiting"
+    producer     \* "enqueue", "look", "exchange", "wake", "done"
 
-Vars == << items, signal, clearing, eventfd, loop, producer >>
+Vars == << items, buffered, parked, announcing, eventfd, loop, producer >>
 
 Init ==
     /\ items = {}
-    /\ signal = 0
-    /\ clearing = FALSE
+    /\ buffered = {}
+    /\ parked = 0
+    /\ announcing = FALSE
     /\ eventfd = FALSE
-    /\ loop = "clear"
+    /\ loop = "drain"
     /\ producer = [p \in Producers |-> "enqueue"]
 
 Enqueue(p) ==
     /\ producer[p] = "enqueue"
-    /\ items' = items \cup {p}
-    /\ producer' = [producer EXCEPT ![p] = "exchange"]
-    /\ UNCHANGED << signal, clearing, eventfd, loop >>
+    /\ IF ProducerFence
+           THEN items' = items \cup {p} /\ UNCHANGED buffered
+           ELSE buffered' = buffered \cup {p} /\ UNCHANGED items
+    /\ producer' = [producer EXCEPT ![p] = "look"]
+    /\ UNCHANGED << parked, announcing, eventfd, loop >>
 
-ExchangeSignal(p) ==
+ItemBecomesVisible(p) ==
+    /\ p \in buffered
+    /\ buffered' = buffered \ {p}
+    /\ items' = items \cup {p}
+    /\ UNCHANGED << parked, announcing, eventfd, loop, producer >>
+
+LookAtAnnouncement(p) ==
+    /\ producer[p] = "look"
+    /\ producer' = [producer EXCEPT ![p] = IF parked = 1 THEN "exchange" ELSE "done"]
+    /\ UNCHANGED << items, buffered, parked, announcing, eventfd, loop >>
+
+\* Interlocked, so the item is visible as well.
+TakeAnnouncement(p) ==
     /\ producer[p] = "exchange"
-    /\ signal' = 1
-    /\ producer' = [producer EXCEPT ![p] = IF signal = 0 THEN "wake" ELSE "done"]
-    /\ UNCHANGED << items, clearing, eventfd, loop >>
+    /\ parked' = 0
+    /\ items' = IF p \in buffered THEN items \cup {p} ELSE items
+    /\ buffered' = buffered \ {p}
+    /\ producer' = [producer EXCEPT ![p] = IF parked = 1 THEN "wake" ELSE "done"]
+    /\ UNCHANGED << announcing, eventfd, loop >>
 
 WriteEventFd(p) ==
     /\ producer[p] = "wake"
     /\ eventfd' = TRUE
     /\ producer' = [producer EXCEPT ![p] = "done"]
-    /\ UNCHANGED << items, signal, clearing, loop >>
+    /\ UNCHANGED << items, buffered, parked, announcing, loop >>
 
-ClearSignal ==
-    /\ loop = "clear"
-    /\ loop' = "drain"
-    /\ IF FullFence
-           THEN signal' = 0 /\ UNCHANGED clearing
-           ELSE clearing' = TRUE /\ UNCHANGED signal
-    /\ UNCHANGED << items, eventfd, producer >>
-
-StoreBecomesVisible ==
-    /\ clearing
-    /\ signal' = 0
-    /\ clearing' = FALSE
-    /\ UNCHANGED << items, eventfd, loop, producer >>
-
-\* Taking an item is an interlocked operation, which makes the store visible too.
 RunItem ==
     /\ loop = "drain"
     /\ \E p \in items : items' = items \ {p}
-    /\ signal' = IF clearing THEN 0 ELSE signal
-    /\ clearing' = FALSE
-    /\ UNCHANGED << eventfd, loop, producer >>
+    /\ UNCHANGED << buffered, parked, announcing, eventfd, loop, producer >>
 
-\* The drain and HasWork found nothing.
-Park ==
+Announce ==
     /\ loop = "drain"
     /\ items = {}
-    /\ loop' = "parked"
-    /\ UNCHANGED << items, signal, clearing, eventfd, producer >>
+    /\ loop' = "look"
+    /\ IF LoopFence
+           THEN parked' = 1 /\ UNCHANGED announcing
+           ELSE announcing' = TRUE /\ UNCHANGED parked
+    /\ UNCHANGED << items, buffered, eventfd, producer >>
 
-Unpark ==
-    /\ loop = "parked"
-    /\ eventfd
-    /\ eventfd' = FALSE
-    /\ loop' = "clear"
-    /\ UNCHANGED << items, signal, clearing, producer >>
+AnnouncementBecomesVisible ==
+    /\ announcing
+    /\ parked' = 1
+    /\ announcing' = FALSE
+    /\ UNCHANGED << items, buffered, eventfd, loop, producer >>
+
+FindWork ==
+    /\ loop = "look"
+    /\ items # {}
+    /\ parked' = 0
+    /\ announcing' = FALSE
+    /\ loop' = "drain"
+    /\ UNCHANGED << items, buffered, eventfd, producer >>
+
+Wait ==
+    /\ loop = "look"
+    /\ items = {}
+    /\ loop' = "waiting"
+    /\ UNCHANGED << items, buffered, parked, announcing, eventfd, producer >>
+
+\* By the eventfd, or by any other completion.
+Return ==
+    /\ loop = "waiting"
+    /\ eventfd' \in {FALSE, eventfd}
+    /\ parked' = 0
+    /\ announcing' = FALSE
+    /\ loop' = "drain"
+    /\ UNCHANGED << items, buffered, producer >>
 
 Next ==
-    \/ \E p \in Producers : Enqueue(p) \/ ExchangeSignal(p) \/ WriteEventFd(p)
-    \/ ClearSignal
-    \/ StoreBecomesVisible
+    \/ \E p \in Producers :
+        Enqueue(p) \/ ItemBecomesVisible(p) \/ LookAtAnnouncement(p) \/ TakeAnnouncement(p) \/ WriteEventFd(p)
     \/ RunItem
-    \/ Park
-    \/ Unpark
+    \/ Announce
+    \/ AnnouncementBecomesVisible
+    \/ FindWork
+    \/ Wait
+    \/ Return
 
 Spec == Init /\ [][Next]_Vars
 
 TypeOK ==
     /\ items \subseteq Producers
-    /\ signal \in {0, 1}
-    /\ clearing \in BOOLEAN
+    /\ buffered \subseteq Producers
+    /\ parked \in {0, 1}
+    /\ announcing \in BOOLEAN
     /\ eventfd \in BOOLEAN
-    /\ loop \in {"clear", "drain", "parked"}
-    /\ producer \in [Producers -> {"enqueue", "exchange", "wake", "done"}]
+    /\ loop \in {"drain", "look", "waiting"}
+    /\ producer \in [Producers -> {"enqueue", "look", "exchange", "wake", "done"}]
 
-\* An item in front of a parked loop has a wake that is written or on its way.
+\* An item in front of a waiting loop has a wake that is written or on its way.
 NoItemWithoutWake ==
-    (loop = "parked" /\ items # {}) =>
-        eventfd \/ \E p \in Producers : producer[p] \in {"exchange", "wake"}
+    (loop = "waiting" /\ items # {}) =>
+        eventfd \/ \E p \in Producers : producer[p] \in {"look", "exchange", "wake"}
 
 ====

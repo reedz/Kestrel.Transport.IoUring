@@ -199,8 +199,11 @@ MultiListener_FixDrainOnUnbindLateCompleteExpectedViolation.cfg|violation|focuse
 MultiListener_FixDrainOnUnbindExpectedViolation.cfg|violation|focused safety|invariant|DisposedHasNoDroppedRefs|2000
 MultiListener_ForwardProgress.cfg|pass|focused liveness|pass|EventuallyInTransitWitness, EventuallyMergedWitness, TransitEventuallyAccepted|2
 # The pipe scheduler's wake signal: a full fence, and the older release store.
-SchedulerWake_CorrectedSafety.cfg|pass|exhaustive safety|pass|TypeOK, NoItemWithoutWake|800
-SchedulerWake_ReleaseStoreExpectedViolation.cfg|violation|exhaustive safety|invariant|NoItemWithoutWake|30
+HandOver_CorrectedSafety.cfg|pass|exhaustive safety|pass|OneOwner|100
+HandOver_NoRecheckExpectedViolation.cfg|violation|exhaustive safety|invariant|NothingForgotten|5
+SchedulerWake_CorrectedSafety.cfg|pass|exhaustive safety|pass|TypeOK, NoItemWithoutWake|100
+SchedulerWake_NoLoopFenceExpectedViolation.cfg|violation|exhaustive safety|invariant|NoItemWithoutWake|10
+SchedulerWake_NoProducerFenceExpectedViolation.cfg|violation|exhaustive safety|invariant|NoItemWithoutWake|10
 # Teardown drain (NEW-01/NEW-02): memory handed to the kernel is released only
 # after the operation ledger is observed at zero; otherwise quarantine. The
 # mutations are the pre-fix trust-close order, free-after-timeout, and a ledger

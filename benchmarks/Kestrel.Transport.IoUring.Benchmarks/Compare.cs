@@ -139,7 +139,7 @@ public static partial class Compare
             {
                 Sample sample = await MeasureAsync(longer, pair, arm, workload, rate);
                 await log.WriteLineAsync(JsonSerializer.Serialize(sample with { Workload = $"{workload.Name}@{rate}" }));
-                if (sample.Failure != null || sample.Errors > 0 || sample.Rps < rate * 0.98)
+                if (sample.Failure != null || sample.Errors > 0 || sample.Rps < rate * 0.95) // connecting takes its share of the time
                     return $"; p99 at {rate:N0}/s: {arm} did not sustain it";
                 p99[arm] = sample.P99Ms;
             }

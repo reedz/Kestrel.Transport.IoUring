@@ -233,6 +233,9 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
             throw;
         }
 
+        IoUringConnectionListener[] rings = [.. workers.Cast<IoUringConnectionListener>()];
+        for (int i = 0; i < rings.Length; i++)
+            rings[i].JoinRings(rings, i);
         return new WorkerSet(publishedEndPoint, workers, sharedSocket);
     }
 

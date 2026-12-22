@@ -120,9 +120,12 @@ connection. The owner never waits for it (**F2**), and a `ConnectionClosed` call
 
 ## Connections the application never received
 
-An accepted connection has exactly one holder: the ring's parked queue, the ring's accept channel, the forwarder, the merged
+An accepted connection has exactly one holder: the ring that accepted it, the queue in which it is handed over to another ring of the
+listener, that ring's parked queue, the ring's accept channel, the forwarder, the merged
 channel, or the application. Taking it out of a queue transfers it.
 
+* A ring takes descriptors over only while its loop runs. It closes what is still queued when the loop ends, and a ring that handed one
+  over looks again afterwards, so none stays behind. A ring that is unbinding closes them, like connections it accepts itself.
 * Unbind (owner): connections in the parked queue are aborted and disposed. A connection accepted concurrently, which finds
   the channel completed, is treated the same way. Entries already in the channel can still be accepted, then `AcceptAsync`
   returns null.

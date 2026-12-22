@@ -38,8 +38,7 @@ probe showed it; otherwise it was established by independent source reviews.
   shared-socket runs had requests waiting over 2 s (wrk timeouts, 2 to 1,148 per
   run; maximum latency 0.6-2.0 s) and the listen queue overflowed (up to 5,654 drops per run, resent SYNs); 5
   `SO_REUSEPORT` runs had no errors, no overflows and a 0.22-0.31 s maximum. A backlog of 4,096 removed the
-  overflows but not the timeouts (1,247 in one of two runs). Throughput was the same. Handing accepted connections
-  from the ring that accepts them to its siblings would remove the limit; it is not implemented.
+  overflows but not the timeouts (1,247 in one of two runs). Throughput was the same.
 * **Per-ring tables hold the whole limit.** Connection admission is shared, so each ring's slot table (about 20 bytes
   per slot) and, with `EnableRegisteredFiles`, its fixed-file table are sized for the full `MaxConnections`. A
   fixed-file table larger than `RLIMIT_NOFILE` cannot be registered and the ring silently runs without registered

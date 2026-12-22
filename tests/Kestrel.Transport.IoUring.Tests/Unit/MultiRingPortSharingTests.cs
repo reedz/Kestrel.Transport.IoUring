@@ -337,12 +337,108 @@ public class MultiRingPortSharingTests
         }
     }
 
-    private static async Task<IoUringMultiListener> BindAsync(bool? reusePort, int maxConnections = 64)
+    [Theory]
+    [InlineData(new[] { 0, 0, 0, 0 }, 2, 0)] // the first ones share a ring, whoever accepts them
+    [InlineData(new[] { 3, 0, 0, 0 }, 0, 0)]
+    [InlineData(new[] { 4, 0, 0, 0 }, 0, 1)]
+    [InlineData(new[] { 8, 7, 0, 0 }, 3, 1)]
+    [InlineData(new[] { 8, 8, 0, 0 }, 3, 2)]
+    [InlineData(new[] { 8, 8, 8, 0 }, 0, 3)]
+    [InlineData(new[] { 20, 10, 20, 20 }, 0, 1)]
+    [InlineData(new[] { 17, 16, 17, 18 }, 3, 3)] // not worth a wake-up
+    [InlineData(new[] { 17, 16, 17, 19 }, 3, 1)]
+    public void Balancer_FillsRingsInTurn_ThenKeepsThemEven(int[] loads, int accepting, int expected) =>
+        ConnectionBalancer.Choose(loads, accepting).Should().Be(expected);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Connections_AreSpreadEvenly_AndAllServed(bool reusePort)
+    {
+        if (!Ring.IsSupported) return;
+
+        await using IoUringMultiListener listener = await BindAsync(reusePort, maxConnections: 64, rings: 4);
+        var clients = new List<Socket>();
+        var servers = new List<ConnectionContext>();
+        try
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                clients.Add(client);
+                await client.ConnectAsync(listener.EndPoint);
+                servers.Add((await listener.AcceptAsync().AsTask().WaitAsync(Limit))!);
+                if (i == 3)
+                    Loads().Should().Equal(4, 0, 0, 0);
+                // While one is handed over it counts twice for a moment, so another ring may start one early.
+                if (i == 15)
+                    Loads().Should().Match(loads => loads.ElementAt(0) >= 7 && loads.ElementAt(1) >= 7 && loads.ElementAt(3) == 0);
+            }
+
+            Loads().Should().OnlyContain(load => load >= 9 && load <= 11);
+            foreach (Socket client in clients)
+                await client.SendAsync(new byte[] { 1 });
+            foreach (ConnectionContext server in servers)
+                (await server.Transport.Input.ReadAsync().AsTask().WaitAsync(Limit)).Buffer.Length.Should().Be(1);
+        }
+        finally
+        {
+            foreach (ConnectionContext server in servers)
+                await server.DisposeAsync().AsTask().WaitAsync(Limit);
+            foreach (Socket client in clients)
+                client.Dispose();
+        }
+
+        int[] Loads() => [.. Workers(listener).Select(ring => ring.ActiveConnectionCountForTests)];
+    }
+
+    [Fact]
+    public async Task StoppingWhileRingsHandConnectionsOver_LeavesNoneOpen()
+    {
+        if (!Ring.IsSupported) return;
+
+        for (int round = 0; round < 20; round++)
+        {
+            IoUringMultiListener listener = await BindAsync(reusePort: true, maxConnections: 256, rings: 4);
+            using var stop = new CancellationTokenSource();
+            Task accept = Task.Run(async () =>
+            {
+                while (await listener.AcceptAsync() is { } connection)
+                    _ = connection.DisposeAsync();
+            });
+            Task[] connecting = [.. Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                    try
+                    {
+                        await client.ConnectAsync(listener.EndPoint, stop.Token);
+                        // Whatever happens to the connection, the client must notice.
+                        await client.ReceiveAsync(new byte[1], stop.Token).AsTask().WaitAsync(Limit);
+                    }
+                    catch (Exception ex) when (ex is SocketException or OperationCanceledException) { }
+                }
+            }))];
+            await Task.Delay(30);
+
+            await listener.UnbindAsync();
+            await accept.WaitAsync(Limit);
+            await listener.DisposeAsync().AsTask().WaitAsync(Limit);
+            await Task.Delay(20);
+            stop.Cancel();
+            await Task.WhenAll(connecting).WaitAsync(Limit);
+
+            Workers(listener).Should().OnlyContain(ring => ring.HandedOverForTests == 0 && ring.ActiveConnectionCountForTests == 0);
+        }
+    }
+
+    private static async Task<IoUringMultiListener> BindAsync(bool? reusePort, int maxConnections = 64, int rings = 2)
     {
         var options = new IoUringTransportOptions
         {
             RequireIoUring = true,
-            ThreadCount = 2,
+            ThreadCount = rings,
             MaxConnections = maxConnections,
         };
         if (reusePort is { } value)

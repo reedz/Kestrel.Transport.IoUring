@@ -702,6 +702,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 {
                     IoLoopIterationHook?.Invoke();
                     ProcessLifecycleCommands();
+                    AcceptHandedOver();
                     FlushPendingAccepts();
                     // Drain pipe scheduler work items (send loop continuations).
                     DrainShutdownRequests();
@@ -738,32 +739,12 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                     _applicationBatches?.Flush();
                     if (!didWork)
                     {
-                        // OPT F: dynamic min_complete. Queued pipe-scheduler work,
-                        // an eventfd rearm retry with no read armed, a due-now
-                        // accept retry, or a due recv retry pass that already lost
-                        // a real SQ attempt must all keep the loop nonblocking until
-                        // control work stages the SQE or the kernel frees SQ space.
-                        bool schedulerHasWork = _pipeScheduler != null && _pipeScheduler.HasWork;
-                        long now = Stopwatch.GetTimestamp();
-                        bool acceptRetryDueNow = ListenerAcceptRetryState.IsDueNow(
-                            _acceptRetryRequired,
-                            _acceptInFlight,
-                            _stopping || _acceptPaused || _acceptCancelInFlight,
-                            _cts.IsCancellationRequested,
-                            now,
-                            Volatile.Read(ref _acceptRetryNotBeforeTimestamp));
-                        bool recvRetryPassDueNow =
-                            _recvRetryState.HasPendingRetryPassWork &&
-                            now >= Volatile.Read(ref _recvRetryNotBeforeTimestamp);
-                        if (!recvRetryPassDueNow)
-                            _recvRetryState.ClearBlockedOnSq();
-                        _ring.SubmitAndWait(
-                            ListenerIoLoopWaitPolicy.GetMinComplete(
-                                schedulerHasWork,
-                                _eventFdReadState.RetryPendingWithoutReadInFlight,
-                                acceptRetryDueNow,
-                                recvRetryPassDueNow &&
-                                    (_recvRetryState.BlockedOnSq || _recvRetryState.BudgetLimited)));
+                        // Sending takes place in this call, and usually leaves completions behind. Were it part of the wait below, every
+                        // application thread that flushes meanwhile would take the loop for parked and wake it for nothing.
+                        if (_ring.HasUnsubmittedSqes)
+                            _ring.Submit();
+                        if (!_ring.TryPeekCompletion(out _))
+                            WaitForCompletions();
                         ProcessCompletions();
                     }
                     _consecutiveErrors = 0;
@@ -801,6 +782,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             // Nor will another connection be accepted, whatever ended the loop: release a waiting AcceptAsync.
             _acceptChannel.Writer.TryComplete();
             DiscardParkedAccepts();
+            StopTakingOver();
 
             TeardownOutcome outcome;
             try
@@ -1699,7 +1681,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 return;
             }
 
-            AcceptConnection(socketFd);
+            if (!TryHandOver(socketFd))
+                AcceptConnection(socketFd);
             _acceptMultishotActive = more;
         }
 
@@ -1707,6 +1690,86 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         // outstanding (ResumeAcceptIfIdle runs when that completes).
         if (!more && !delayedRetry)
             ResumeAcceptIfIdle();
+    }
+
+    // The rings of a multi-ring listener, once all of them exist. Each may give the others connections it accepted.
+    private IoUringConnectionListener[]? _rings;
+    private int _ringIndex;
+    private int[] _ringLoads = [];
+
+    // Connections other rings accepted for this one. Whoever takes a descriptor out owns it.
+    private readonly ConcurrentQueue<int> _handedOver = new();
+    private int _handedOverCount;
+    private int _handOverClosed;
+
+    /// <summary>Any thread, once: from now on accepted connections are distributed evenly over <paramref name="rings"/>.</summary>
+    internal void JoinRings(IoUringConnectionListener[] rings, int index)
+    {
+        _ringIndex = index;
+        _ringLoads = new int[rings.Length];
+        Volatile.Write(ref _rings, rings);
+    }
+
+    internal int HandedOverForTests => Volatile.Read(ref _handedOverCount);
+
+    private int Load => Volatile.Read(ref _activeConnectionCount) + Volatile.Read(ref _handedOverCount);
+
+    /// <summary>Gives an accepted connection to another ring if that one should serve it.</summary>
+    private bool TryHandOver(int socketFd)
+    {
+        if (Volatile.Read(ref _rings) is not { } rings)
+            return false;
+
+        for (int i = 0; i < rings.Length; i++)
+            _ringLoads[i] = rings[i].Load;
+        int chosen = ConnectionBalancer.Choose(_ringLoads, _ringIndex);
+        return chosen != _ringIndex && rings[chosen].TryTakeOver(socketFd);
+    }
+
+    /// <summary>Called by another ring's thread. False: this ring takes no connections, the caller keeps it.</summary>
+    private bool TryTakeOver(int socketFd)
+    {
+        if (_stopping || Volatile.Read(ref _acceptPausedSignal) != 0 || Volatile.Read(ref _handOverClosed) != 0)
+            return false;
+
+        Interlocked.Increment(ref _handedOverCount);
+        _handedOver.Enqueue(socketFd);
+        // If the loop ended in between, it may not have seen this one.
+        Interlocked.MemoryBarrier();
+        if (Volatile.Read(ref _handOverClosed) != 0)
+            CloseHandedOver();
+        else
+            WakeIoLoop();
+        return true;
+    }
+
+    /// <summary>Loop thread: accepts what other rings handed over.</summary>
+    private void AcceptHandedOver()
+    {
+        while (_handedOver.TryDequeue(out int socketFd))
+        {
+            if (_stopping)
+                Libc.close(socketFd);
+            else
+                AcceptConnection(socketFd);
+            Interlocked.Decrement(ref _handedOverCount);
+        }
+    }
+
+    /// <summary>Any thread: the loop has ended or is stuck. Nothing is taken over any more, and what is waiting is closed.</summary>
+    private void StopTakingOver()
+    {
+        Interlocked.Exchange(ref _handOverClosed, 1);
+        CloseHandedOver();
+    }
+
+    private void CloseHandedOver()
+    {
+        while (_handedOver.TryDequeue(out int socketFd))
+        {
+            Libc.close(socketFd);
+            Interlocked.Decrement(ref _handedOverCount);
+        }
     }
 
     /// <summary>
@@ -1798,6 +1861,36 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             conn.Discard("The listener stopped before the connection was accepted.");
         _acceptPaused = false;
         Volatile.Write(ref _acceptPausedSignal, 0);
+    }
+
+    /// <summary>
+    /// Waits in the kernel, unless something is due that no completion announces: queued work, an eventfd read that could not be
+    /// armed, an accept retry, or receive work that found the submission queue full.
+    /// </summary>
+    private void WaitForCompletions()
+    {
+        bool schedulerHasWork = !_pipeScheduler!.TryPark();
+        long now = Stopwatch.GetTimestamp();
+        bool acceptRetryDueNow = ListenerAcceptRetryState.IsDueNow(
+            _acceptRetryRequired,
+            _acceptInFlight,
+            _stopping || _acceptPaused || _acceptCancelInFlight,
+            _cts.IsCancellationRequested,
+            now,
+            Volatile.Read(ref _acceptRetryNotBeforeTimestamp));
+        bool recvRetryPassDueNow =
+            _recvRetryState.HasPendingRetryPassWork &&
+            now >= Volatile.Read(ref _recvRetryNotBeforeTimestamp);
+        if (!recvRetryPassDueNow)
+            _recvRetryState.ClearBlockedOnSq();
+        _ring.SubmitAndWait(
+            ListenerIoLoopWaitPolicy.GetMinComplete(
+                schedulerHasWork,
+                _eventFdReadState.RetryPendingWithoutReadInFlight,
+                acceptRetryDueNow,
+                recvRetryPassDueNow &&
+                    (_recvRetryState.BlockedOnSq || _recvRetryState.BudgetLimited)));
+        _pipeScheduler.Unpark();
     }
 
     /// <summary>
@@ -2202,6 +2295,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             "still use are quarantined for the rest of the process.",
             EndPoint);
 
+        StopTakingOver();
         // Continuations the loop had taken out of their pipes, but not handed over yet.
         _applicationBatches?.DetachLoop();
         // Array element reads are safe while the owner runs, and this only wakes the application's own waits.
