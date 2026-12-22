@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using FluentAssertions;
 using Microsoft.AspNetCore.Connections;
 using Xunit;
@@ -100,14 +101,19 @@ public class ConnectionLifecycleTests
         if (Skips(kind)) return;
         await using var t = await StartAsync(kind, configureSockets: o => o.MaxReadBufferSize = 32 * 1024);
         var (client, server) = await t.ConnectPairAsync();
+        Task closed = Closed(server);
         using var stop = new CancellationTokenSource();
-        Task upload = UploadAsync(client, stop.Token);
-        await Task.Delay(200);
+        var sent = new StrongBox<long>();
+        Task upload = UploadAsync(client, sent, stop.Token);
+        await StalledAsync(sent);
 
         server.Transport.Output.Complete();
+        await closed.WaitAsync(Limit);
 
-        // How much of the upload is still readable differs; that reading ends does not.
-        await DrainAsync(server);
+        // The bytes already in the pipe are not readable any more either: that is what a completed-with-error pipe does.
+        var (bytes, error) = await DrainAsync(server);
+        bytes.Should().Be(0);
+        error.Should().BeOfType<ConnectionAbortedException>();
         await server.DisposeAsync().AsTask().WaitAsync(Limit);
         stop.Cancel();
         await upload.WaitAsync(Limit);
@@ -341,6 +347,30 @@ public class ConnectionLifecycleTests
     }
 
     [Theory, MemberData(nameof(IoUring), MemberType = typeof(TransportHarness))]
+    public async Task ListenerDisposedWithoutAnyAccept_ReleasesEveryConnection(TransportKind kind)
+    {
+        if (Skips(kind)) return;
+        // Parked queue, accept channel, forwarder and merged channel all hold connections, with data in their pipes.
+        await using var t = await StartAsync(kind, o => o.AcceptQueueCapacity = 1);
+        var clients = new List<Socket>();
+        for (int i = 0; i < 12; i++)
+        {
+            Socket client = await t.ConnectAsync();
+            await client.SendAsync(Data);
+            clients.Add(client);
+        }
+        await WaitUntilAsync(() => t.Pool!.Outstanding > 0, "some connections were accepted by a ring");
+        await Task.Delay(200);
+
+        await t.Listener.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+
+        foreach (Socket client in clients)
+            await PeerDrainAsync(client);
+        t.Pool!.Outstanding.Should().Be(0);
+        t.Pool.Verify().Should().BeEmpty();
+    }
+
+    [Theory, MemberData(nameof(IoUring), MemberType = typeof(TransportHarness))]
     public async Task ConcurrentListenerDisposals_AllWaitForTheEnd(TransportKind kind)
     {
         if (Skips(kind)) return;
@@ -364,15 +394,28 @@ public class ConnectionLifecycleTests
         }
     }
 
-    private static async Task UploadAsync(Socket client, CancellationToken token)
+    private static async Task UploadAsync(Socket client, StrongBox<long> sent, CancellationToken token)
     {
         try
         {
             while (true)
-                await client.SendAsync(new byte[64 * 1024], token);
+                Interlocked.Add(ref sent.Value, await client.SendAsync(new byte[64 * 1024], token));
         }
         catch (Exception ex) when (ex is SocketException or OperationCanceledException)
         {
+        }
+    }
+
+    /// <summary>Waits until the peer cannot send any more: the server's pipe is paused and TCP flow control has set in.</summary>
+    private static async Task StalledAsync(StrongBox<long> sent)
+    {
+        long last = -1;
+        for (int quiet = 0; quiet < 10;)
+        {
+            await Task.Delay(20);
+            long now = Interlocked.Read(ref sent.Value);
+            quiet = now == last && now > 0 ? quiet + 1 : 0;
+            last = now;
         }
     }
 

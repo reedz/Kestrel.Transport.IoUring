@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Kestrel.Transport.IoUring.Native;
 
@@ -385,8 +386,21 @@ public sealed class Ring : IDisposable
         return true;
     }
 
+    private int _ownerThreadId;
+
+    /// <summary>The calling thread is the only one that prepares requests from now on. Checked in debug builds.</summary>
+    internal void TakeOwnership() => _ownerThreadId = Environment.CurrentManagedThreadId;
+
+    [Conditional("DEBUG")]
+    private void VerifyOwner()
+    {
+        if (_ownerThreadId != 0 && _ownerThreadId != Environment.CurrentManagedThreadId)
+            throw new InvalidOperationException("A request was prepared on a thread that does not own the ring.");
+    }
+
     internal unsafe bool TryGetSqe(out IoUringSqe* sqe)
     {
+        VerifyOwner();
         if (_submissionsSealed || !_sq.TryGetSqe(out sqe))
         {
             sqe = null;

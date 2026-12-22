@@ -174,6 +174,88 @@ public class ListenerTeardownTests
             "a quarantined listener releases nothing");
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Quarantine_WakesApplicationsButReleasesNoBlock(bool wedgeTheLoop, bool inline)
+    {
+        if (!Ring.IsSupported) return;
+
+        using var wedge = new ManualResetEventSlim(false);
+        using var foreign = new ForeignEventFdRead();
+        int wedging = 0;
+        var pool = new Conformance.PoisoningMemoryPool();
+        var options = TestTransport.Apply(new IoUringTransportOptions
+        {
+            UnsafeInlineScheduling = inline,
+            MemoryPoolFactory = () => pool,
+        });
+        var ring = new Ring((uint)options.EffectiveRingSize);
+        foreign.Attach(ring);
+        var listener = new IoUringConnectionListener(
+            new IPEndPoint(IPAddress.Loopback, 0), ring, options, NullLogger<IoUringConnectionListener>.Instance)
+        {
+            IoLoopIterationHook = () =>
+            {
+                foreign.InjectOnce();
+                if (Volatile.Read(ref wedging) == 1)
+                    wedge.Wait();
+            },
+            SuppressTeardownCancels = true,
+            ShutdownStepTimeout = TimeSpan.FromMilliseconds(300),
+            TeardownDrainTimeout = TimeSpan.FromMilliseconds(300),
+        };
+        listener.Bind(options.ListenBacklog);
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { ReceiveBufferSize = 4096 };
+        try
+        {
+            await client.ConnectAsync((IPEndPoint)listener.EndPoint);
+            var connection = (await listener.AcceptAsync().AsTask().WaitAsync(Limit))!;
+            // Off the test's thread: a continuation that runs inline must not be able to block the disposal either.
+            Task read = Task.Run(async () =>
+            {
+                try { await connection.Transport.Input.ReadAsync(); }
+                catch (Microsoft.AspNetCore.Connections.ConnectionAbortedException) { }
+            });
+            Task write = Task.Run(async () =>
+            {
+                while (true)
+                {
+                    var flush = await connection.Transport.Output.WriteAsync(new byte[16 * 1024]);
+                    if (flush.IsCanceled || flush.IsCompleted)
+                        return;
+                }
+            });
+            await Task.Delay(300); // the peer does not read: the output is paused with a send in flight
+            write.IsCompleted.Should().BeFalse();
+            int heldBefore = pool.Outstanding;
+            heldBefore.Should().BeGreaterThan(0);
+
+            if (wedgeTheLoop)
+            {
+                Volatile.Write(ref wedging, 1);
+                listener.WakeIoLoopForTests();
+                await Task.Delay(100);
+            }
+            await listener.DisposeAsync().AsTask().WaitAsync(Limit);
+
+            IoUringQuarantine.Contains(listener).Should().BeTrue();
+            await read.WaitAsync(Limit);
+            await write.WaitAsync(Limit);
+            await connection.DisposeAsync().AsTask().WaitAsync(Limit);
+            pool.IsDisposed.Should().BeFalse();
+            pool.Verify().Should().BeEmpty();
+            if (wedgeTheLoop)
+                pool.Outstanding.Should().BeGreaterThanOrEqualTo(heldBefore, "the send in flight may still read its blocks");
+        }
+        finally
+        {
+            wedge.Set();
+        }
+    }
+
     [Fact]
     public async Task Dispose_CancelsRequestsTheListenerDoesNotTrack()
     {

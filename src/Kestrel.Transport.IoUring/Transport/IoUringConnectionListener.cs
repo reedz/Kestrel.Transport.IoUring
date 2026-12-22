@@ -392,18 +392,13 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         SubmitAccept();
         SubmitEventFdRead();
 
-        // A disabled ring (SINGLE_ISSUER) is enabled by the IO loop thread, which thereby becomes its only issuer;
-        // the requests prepared above are submitted from there.
+        // The requests prepared above are submitted by the IO loop thread, never from here: the kernel cancels a thread's
+        // requests when it exits, and this may be a ThreadPool thread. (A disabled ring, SINGLE_ISSUER, is also enabled there.)
         if (_options.EnableSingleIssuer &&
             (_ring.SetupFlags & IoUringConstants.IORING_SETUP_SINGLE_ISSUER) == 0)
         {
             _logger.LogInformation("IORING_SETUP_SINGLE_ISSUER is not supported by this kernel; continuing without it.");
         }
-        if (!_ring.IsDisabled)
-        {
-            _ring.Submit();
-        }
-
         _pipeScheduler = new IoUringPipeScheduler(WakeIoLoop);
 
         var ioThread = new Thread(RunIoLoop)
@@ -706,6 +701,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             try
             {
                 _ring.EnableRings();
+                _ring.TakeOwnership();
                 _loopActivated.TrySetResult();
             }
             catch (Exception ex)
@@ -2114,6 +2110,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         else
         {
             // No loop ever owned the ring, so this thread does (requests may have been prepared by Bind).
+            _ring.TakeOwnership();
             _connectionsDrained.TrySetResult();
             TeardownOutcome outcome;
             try
