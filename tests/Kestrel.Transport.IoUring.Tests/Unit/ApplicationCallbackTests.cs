@@ -56,11 +56,16 @@ public class ApplicationCallbackTests
         Task<FlushResult> flush = connection.Transport.Output.WriteAsync(new byte[128 * 1024]).AsTask();
         flush.IsCompleted.Should().BeFalse();
         int held = pool.Outstanding;
-        Task read = Task.Run(async () =>
+        Task read = ReadAsync(); // waiting when this returns
+        async Task ReadAsync()
         {
-            Func<Task> next = async () => await connection.Transport.Input.ReadAsync().ConfigureAwait(false);
-            await next.Should().ThrowAsync<ConnectionAbortedException>();
-        });
+            try
+            {
+                await connection.Transport.Input.ReadAsync().ConfigureAwait(false);
+                throw new InvalidOperationException("The read should have failed.");
+            }
+            catch (ConnectionAbortedException) { }
+        }
         // Runs on whichever thread ends the read, and waits for everything else.
         Task all = read.ContinueWith(
             _ =>
@@ -69,7 +74,6 @@ public class ApplicationCallbackTests
                 flush.Wait(Limit).Should().BeTrue();
             },
             TaskContinuationOptions.ExecuteSynchronously);
-        await Task.Delay(50);
 
         connection.AbandonAfterFailedTeardown();
 

@@ -9,8 +9,8 @@ probe showed it; otherwise it was established by independent source reviews.
 * **Quarantine is a deliberate leak.** If disposal cannot show within 5 seconds that the kernel has finished every
   request of a ring (a request that never ends, a lost completion, or an IO loop that does not stop), the listener,
   its ring, mappings, provided buffers and the connections' pinned memory are kept for the rest of the process
-  rather than released while the kernel might still write into them. Received data that was waiting for an application stays counted
-  in the process-wide receive limit, because it stays in memory. The leak is bounded per affected ring but
+  rather than released while the kernel might still write into them. If the IO loop itself is stuck, received data that was
+  waiting for an application stays in memory and counted in the process-wide receive limit. The leak is bounded per affected ring but
   accumulates if it keeps happening; it is logged as an error and counted (`IoUringQuarantine`). Not observed outside
   tests that force it.
 * **Deferred recv EOF is not observable while the input pipe is paused (parity, not a regression).** A peer FIN that

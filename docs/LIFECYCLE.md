@@ -141,8 +141,8 @@ reason completes the accept channel.
 
 Data queued behind paused flushes is charged to the connection (existing limit) and to one budget for the **process**: a
 quarter of the memory available to it, between 16 and 256 MiB. A charge is made before copying and returned once, when the
-data moves into the pipe or is dropped. The queue of a ring whose loop is stuck stays in memory, and stays charged. Exceeding either
-limit aborts the connection.
+data moves into the pipe or is dropped. In quarantine it is dropped too, unless the loop is stuck: then the loop still owns
+it, and it stays in memory and charged. Exceeding either limit aborts the connection.
 
 ## Listener disposal and quarantine
 

@@ -108,9 +108,8 @@ foreach (var b in factory.Bindings)
     Console.WriteLine($"{b.EndPoint}: {b.Mode}, rings={b.RingCount}, fallback={b.FallbackReason}");
 ```
 
-Set `RequireIoUring = true` in benchmarks and tests so a host that blocks io_uring fails loudly. Endpoint types that
-io_uring never serves (for example Unix domain sockets) still use SocketTransport and are reported as
-`SocketFallback`.
+Set `RequireIoUring = true` in benchmarks and tests so a host that blocks io_uring fails loudly. Kestrel gives
+endpoints that io_uring never serves, such as Unix domain sockets, to SocketTransport directly; they are not listed.
 
 Diagnostics can be enabled with `LogPoolStatsInterval` or the
 `IOURING_LOG_POOL_STATS_INTERVAL` environment variable. `IOURING_SPIN_COUNT`

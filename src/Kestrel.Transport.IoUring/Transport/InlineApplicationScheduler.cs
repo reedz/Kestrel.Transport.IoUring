@@ -25,7 +25,10 @@ internal sealed class InlineApplicationScheduler(ILogger logger) : PipeScheduler
         // The next callback may belong to another connection. (Capture returns null while flow is suppressed.)
         // Restoring runs handlers for AsyncLocal changes, which can change the context again.
         for (int i = 0; i < 3 && context != null && !ReferenceEquals(ExecutionContext.Capture(), context); i++)
-            ExecutionContext.Restore(context);
+        {
+            try { ExecutionContext.Restore(context); }
+            catch (Exception ex) { logger.LogError(ex, "A handler for AsyncLocal changes failed on the io_uring thread."); }
+        }
         if (SynchronizationContext.Current != synchronizationContext)
             SynchronizationContext.SetSynchronizationContext(synchronizationContext);
     }

@@ -184,6 +184,7 @@ public class ListenerTeardownTests
         if (!Ring.IsSupported) return;
 
         using var wedge = new ManualResetEventSlim(false);
+        using var wedged = new ManualResetEventSlim(false);
         using var foreign = new ForeignEventFdRead();
         int wedging = 0;
         var pool = new Conformance.PoisoningMemoryPool();
@@ -201,7 +202,10 @@ public class ListenerTeardownTests
             {
                 foreign.InjectOnce();
                 if (Volatile.Read(ref wedging) == 1)
+                {
+                    wedged.Set();
                     wedge.Wait();
+                }
             },
             SuppressTeardownCancels = true,
             ShutdownStepTimeout = TimeSpan.FromMilliseconds(300),
@@ -213,11 +217,13 @@ public class ListenerTeardownTests
         {
             await client.ConnectAsync((IPEndPoint)listener.EndPoint);
             var connection = (await listener.AcceptAsync().AsTask().WaitAsync(Limit))!;
+            int writes = 0;
             Task write = Task.Run(async () =>
             {
                 while (true)
                 {
                     var flush = await connection.Transport.Output.WriteAsync(new byte[16 * 1024]);
+                    Interlocked.Increment(ref writes);
                     if (flush.IsCanceled || flush.IsCompleted)
                         return;
                 }
@@ -231,7 +237,12 @@ public class ListenerTeardownTests
                 connection.ConnectionClosed.WaitHandle.WaitOne(Limit).Should().BeTrue("the connection is closed");
                 write.Wait(Limit).Should().BeTrue("the paused flush is woken");
             });
-            await Task.Delay(300); // the peer does not read: the output is paused with a send in flight
+            // The peer does not read: the output pauses, with a send in flight.
+            for (int seen = -1; seen != Volatile.Read(ref writes);)
+            {
+                seen = Volatile.Read(ref writes);
+                await Task.Delay(100);
+            }
             write.IsCompleted.Should().BeFalse();
             int heldBefore = pool.Outstanding;
             heldBefore.Should().BeGreaterThan(0);
@@ -240,7 +251,7 @@ public class ListenerTeardownTests
             {
                 Volatile.Write(ref wedging, 1);
                 listener.WakeIoLoopForTests();
-                await Task.Delay(100);
+                wedged.Wait(Limit).Should().BeTrue();
             }
             await listener.DisposeAsync().AsTask().WaitAsync(Limit);
 
@@ -256,6 +267,97 @@ public class ListenerTeardownTests
         finally
         {
             wedge.Set();
+        }
+    }
+
+    [Fact]
+    public async Task Quarantine_HandsOverTheReadTheStuckLoopHadJustCompleted()
+    {
+        if (!Ring.IsSupported) return;
+
+        using var hold = new ManualResetEventSlim(true);
+        using var held = new ManualResetEventSlim(false);
+        var pool = new StickingPool();
+        var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1, MemoryPoolFactory = () => pool });
+        var listener = new IoUringConnectionListener(
+            new IPEndPoint(IPAddress.Loopback, 0),
+            new Ring((uint)options.EffectiveRingSize, options.SetupFlags),
+            options,
+            NullLogger<IoUringConnectionListener>.Instance)
+        {
+            IoLoopIterationHook = () =>
+            {
+                if (!hold.IsSet)
+                {
+                    held.Set();
+                    hold.Wait();
+                }
+            },
+            ShutdownStepTimeout = TimeSpan.FromMilliseconds(200),
+            TeardownDrainTimeout = TimeSpan.FromMilliseconds(200),
+        };
+        listener.Bind(options.ListenBacklog);
+        using var first = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        using var second = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        try
+        {
+            await first.ConnectAsync(listener.EndPoint);
+            var connection = (await listener.AcceptAsync().AsTask().WaitAsync(Limit))!;
+            await second.ConnectAsync(listener.EndPoint);
+            await listener.AcceptAsync().AsTask().WaitAsync(Limit);
+            var read = connection.Transport.Input.ReadAsync().AsTask();
+
+            // Data for both waits for the same pass of the loop, which gets stuck copying the second one's.
+            hold.Reset();
+            listener.WakeIoLoopForTests();
+            held.Wait(Limit).Should().BeTrue();
+            await first.SendAsync(new byte[100]);
+            await second.SendAsync(new byte[100]);
+            pool.StickOnRent = 2;
+            hold.Set();
+            pool.Stuck.Wait(Limit).Should().BeTrue();
+
+            await listener.DisposeAsync().AsTask().WaitAsync(Limit);
+
+            (await read.WaitAsync(TimeSpan.FromSeconds(5))).Buffer.Length.Should().Be(100);
+        }
+        finally
+        {
+            hold.Set();
+            pool.Release.Set();
+        }
+    }
+
+    private sealed class StickingPool : System.Buffers.MemoryPool<byte>
+    {
+        private int _stickOnRent;
+
+        /// <summary>The n-th rent from now on blocks.</summary>
+        public int StickOnRent { set => Volatile.Write(ref _stickOnRent, value); }
+
+        public ManualResetEventSlim Stuck { get; } = new();
+
+        public ManualResetEventSlim Release { get; } = new();
+
+        public override int MaxBufferSize => 4096;
+
+        public override System.Buffers.IMemoryOwner<byte> Rent(int minBufferSize = -1)
+        {
+            if (Interlocked.Decrement(ref _stickOnRent) == 0)
+            {
+                Stuck.Set();
+                Release.Wait();
+            }
+            return new Owner();
+        }
+
+        protected override void Dispose(bool disposing) { }
+
+        private sealed class Owner : System.Buffers.IMemoryOwner<byte>
+        {
+            public Memory<byte> Memory { get; } = GC.AllocateUninitializedArray<byte>(4096, pinned: true);
+
+            public void Dispose() { }
         }
     }
 
