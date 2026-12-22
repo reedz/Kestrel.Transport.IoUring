@@ -3,27 +3,25 @@ EXTENDS Naturals, Integers, Sequences, FiniteSets, TLC
 
 \* Phase 5 multi-listener / forwarder / shutdown model.
 \*
-\* Traceability to the current implementation:
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringMultiListener.cs:18-184
-\*     (IoUringMultiListener constructor chain, CreateWorkerBuild,
-\*      CreateWorkerOptions, GetWorkerConnectionShare, CreateMergedChannel,
-\*      GetSetupFlags, CreateWorkerSet, and startup forwarders)
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringMultiListener.cs:186-522
-\*     (ForwardAcceptsAsync, explicit in-transit handoff, shutdown-time
-\*      failed-write dispose / continued draining, outer AcceptAsync, cached
-\*      UnbindAsync / DisposeAsync lifecycle sharing, worker-unbind fan-out,
-\*      and unread merged-channel cleanup)
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:1190-1332
-\*     (worker AcceptAsync / UnbindAsync / DisposeAsync listener contract,
-\*      including close-request shutdown and the 5-second drain timeout)
-\*   - tests/Kestrel.Transport.IoUring.Tests/Unit/ConnectionCorrectnessTests.cs:181-231
+\* Traceability to the current implementation (names, not line numbers):
+\*   - src/Kestrel.Transport.IoUring/Transport/IoUringMultiListener.cs
+\*     (constructor chain, CreateWorkerBuild, CreateWorkerOptions,
+\*      GetWorkerConnectionShare, CreateMergedChannel, CreateWorkerSet;
+\*      ForwardAcceptsAsync, ForwardOrDisposeConnectionAsync, AcceptAsync,
+\*      UnbindCoreAsync, DisposeCoreAsync, CompleteMergedWriter,
+\*      DrainMergedConnectionsAsync, AbortAndDisposeConnectionAsync)
+\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs
+\*     (worker AcceptAsync / UnbindAsync / DisposeAsync: unbind discards what is
+\*      parked and leaves the rest open, disposal aborts what the application has
+\*      not disposed)
+\*   - tests/Kestrel.Transport.IoUring.Tests/Unit/ConnectionCorrectnessTests.cs
 \*     (CreateWorkerOptions cloning and exact remainder distribution witnesses)
-\*   - tests/Kestrel.Transport.IoUring.Tests/Unit/MultiListenerBug7RedTests.cs:12-592
+\*   - tests/Kestrel.Transport.IoUring.Tests/Unit/MultiListenerBug7RedTests.cs
 \*     (runtime-only dispose-drain, app-owned handoff, start-all-unbinds,
 \*      call-sharing idempotence, cancellation-sharing witnesses, and
 \*      all-fault aggregation witnesses)
-\*   - specs/tla/Listener.tla:1372-1397, 2602-2648, 3470-3537
-\*     (phase-4 worker-listener accept/dispose contract and focused liveness style)
+\*   - specs/tla/Listener.tla and specs/tla/AcceptDelivery.tla
+\*     (the worker listener's accept, unbind and dispose contract)
 \*
 \* Worker abstraction for this phase:
 \*   1. Each worker is reduced to a bounded accept channel, admission against
@@ -31,11 +29,12 @@ EXTENDS Naturals, Integers, Sequences, FiniteSets, TLC
 \*      connection that finds the channel full stays live until there is room,
 \*      H-03), and the phase-4 listener lifecycle boundary: it can publish
 \*      accepted connections, its AcceptAsync returns the FIFO head or null after
-\*      cancellation/completion, UnbindAsync only stops accepting (application-owned
-\*      connections stay live until Kestrel closes them or DisposeAsync aborts the
-\*      remainder), and DisposeAsync only runs after UnbindAsync.
+\*      completion, UnbindAsync stops accepting and discards what found the channel
+\*      full (WorkerAbortWorkerLive; everything else stays live until its holder
+\*      closes it or DisposeAsync aborts the remainder), and DisposeAsync only runs
+\*      after UnbindAsync.
 \*   2. Internal ring SQ/CQ scheduling, slot generations, recv/send state, and
-\*      worker-local close queues stay in Listener.tla. This module only keeps
+\*      worker-local shutdown queues stay in Listener.tla. This module only keeps
 \*      the ownership effects visible to IoUringMultiListener.
 \*
 \* Compositional note:
@@ -54,7 +53,7 @@ EXTENDS Naturals, Integers, Sequences, FiniteSets, TLC
 \*      the outer AcceptAsync gate closes, CompleteMergedWriter runs before the
 \*      model awaits forwarders, workers stop publishing new accepts, blocked or
 \*      later merged writes abort / dispose that forwarder-owned in-transit ref,
-\*      worker close requests may still flip that ref to aborted underneath the
+\*      a fatal ring error may still flip that ref to aborted underneath the
 \*      forwarder, unread merged backlog drains only after the forwarders stop,
 \*      and completion no longer relies on the app continuing AcceptAsync after
 \*      unbind. The dedicated late-order mutation scenario delays that merged
@@ -66,17 +65,21 @@ EXTENDS Naturals, Integers, Sequences, FiniteSets, TLC
 \*      completion" concurrency obligation stay outside this ownership model.
 \*      They remain runtime-test obligations covered by
 \*      MultiListenerBug7RedTests rather than formal claims here.
-\*   7. KNOWN GAP: worker unbind is still abstracted as completing only after the
-\*      worker's live connections are gone (CompleteWorkerUnbind requires
-\*      WorkerLiveCount(w) = 0; UnboundHasNoLiveConnections). The repaired runtime
-\*      does not abort app-owned connections in UnbindAsync: they stay live until
-\*      Kestrel closes them or the worker's DisposeAsync force-aborts the remainder.
-\*      The ownership claims checked here (forwarder / merged-queue / app handoff)
-\*      do not depend on that timing, but the unbind-completion and
-\*      "unbound => no live connections" claims describe the pre-repair worker.
-\*      The unbind-alone contract is checked in Listener.tla
-\*      (UnbindAloneKeepsLoopRunning) and by GracefulShutdownTests and
-\*      StopUnderLoadTests.
+\*   7. Worker unbind completes once the worker holds no undelivered connection of
+\*      its own (CompleteWorkerUnbind). Connections that have left the worker stay
+\*      open; when the multi-ring unbind has completed, the only ones left are the
+\*      application's (UnboundLeavesOnlyAppConnections), and disposal aborts those
+\*      (WorkerAbortApp after unbind). With FixDrainOnUnbind = FALSE the worker is
+\*      the older one, which closed all of its connections before it reported unbound
+\*      (UnboundHasNoLiveConnections).
+\*   8. An AcceptAsync that already waits when unbind starts can still receive a
+\*      connection until the merged channel is completed. The model closes the gate
+\*      and completes the channel in one step and leaves that out: the connection
+\*      would be the application's, like any other.
+\*   9. AbortAndDisposeConnectionAsync waits for the connection to be finalized, so
+\*      a forwarder or the drain waits for the connection's ring. The model takes
+\*      that for granted; it is bounded only by the timeout of DisposeCoreAsync if
+\*      that ring is stuck.
 
 CONSTANTS
     WorkerCount,
@@ -602,34 +605,35 @@ BeginWorkerUnbind(w) ==
 
 CompleteWorkerUnbind(w) ==
     /\ workerState[w] = "unbinding"
-    /\ WorkerLiveCount(w) = 0
+    /\ IF FixDrainOnUnbind THEN workerLive[w] = {} ELSE WorkerLiveCount(w) = 0
     /\ CompleteWorkerUnbindCore(w)
 
+\* DiscardParkedAccepts: connections that found the accept channel full.
 WorkerAbortWorkerLive(w, c) ==
     /\ workerState[w] = "unbinding"
     /\ c \in workerLive[w]
     /\ connState[c] = "live"
     /\ WorkerAbortWorkerLiveCore(w, c)
 
-\* A worker close request can target a connection whose ConnectionContext is
-\* already sitting in the forwarder's local inTransit slot. The transport becomes
-\* aborted immediately, but the forwarder still owns the reference until it
-\* forwards or drains it.
+\* A fatal error of a worker's ring (FailRing) aborts all of its connections,
+\* including one whose ConnectionContext is already sitting in the forwarder's
+\* local inTransit slot. The transport becomes aborted immediately, but the
+\* forwarder still owns the reference until it forwards or drains it. Unbind alone
+\* does not do this, so no liveness claim relies on it.
 WorkerAbortTransit(w) ==
     /\ workerState[w] = "unbinding"
     /\ inTransit[w] # NoConn
     /\ connState[inTransit[w]] = "live"
     /\ LET c == inTransit[w] IN WorkerAbortExposedCore(c)
 
-\* The worker's close-request queue can target arbitrary queued accepts. The
-\* legacy pre-fix behavior consumes that accept-channel head immediately. The
-\* repaired fake-worker witness instead aborts the queued connection first,
-\* then leaves queue ownership intact so the forwarder can publish or drain the
-\* same reference.
-\* The runtime implementation also disposes that drained ConnectionContext
-\* exactly once, but that exact count stays a runtime obligation rather than a
-\* modeled ownership claim here. Under both flags, the shutdown queue head may
-\* already be transport-aborted; only the ownership effect differs.
+\* The same for a connection in the worker's accept channel. The legacy pre-fix
+\* behavior consumes that accept-channel head immediately. The repaired fake-
+\* worker witness instead aborts the queued connection first, then leaves queue
+\* ownership intact so the forwarder can publish or drain the same reference. The
+\* runtime implementation also disposes that drained ConnectionContext exactly
+\* once, but that exact count stays a runtime obligation rather than a modeled
+\* ownership claim here. Under both flags, the shutdown queue head may already be
+\* transport-aborted; only the ownership effect differs.
 WorkerAbortQueuedHead(w) ==
     /\ workerState[w] = "unbinding"
     /\ workerQueue[w] # << >>
@@ -640,9 +644,9 @@ WorkerAbortQueuedHead(w) ==
               THEN WorkerAbortExposedCore(c)
               ELSE WorkerAbortQueuedHeadCore(w, c)
 
-\* A worker close request can still abort the transport beneath a buffered
-\* merged ref while leaving the app-visible merged entry intact. The later
-\* owner-side drain is modeled separately because the runtime only runs
+\* A ring failure can also abort the transport beneath a buffered merged ref
+\* while leaving the app-visible merged entry intact. The later owner-side drain
+\* is modeled separately because the runtime only runs
 \* DrainMergedConnectionsAsync after the forwarders stop.
 WorkerAbortMergedHead(w) ==
     /\ workerState[w] = "unbinding"
@@ -669,8 +673,10 @@ DrainMergedHead(w) ==
         /\ connState[c] \in {"live", "aborted"}
         /\ WorkerAbortMergedDrainCore(c)
 
+\* While unbinding, a ring failure. Afterwards, the worker's DisposeAsync, which
+\* aborts what the application has not disposed.
 WorkerAbortApp(w, c) ==
-    /\ workerState[w] = "unbinding"
+    /\ workerState[w] \in {"unbinding", "unbound"}
     /\ c \in appOwned
     /\ connWorker[c] = w
     /\ connState[c] = "live"
@@ -708,9 +714,11 @@ CompleteUnbind ==
           ELSE TRUE
     /\ CompleteUnbindCore
 
+\* The workers' DisposeAsync have completed: nothing is live any more.
 DisposeNow ==
     /\ listenerPhase = "unbound"
     /\ disposeRequested
+    /\ NoLiveConnections
     /\ DisposeCore
 
 AnyCreate ==
@@ -890,8 +898,9 @@ ShutdownLiveSpec ==
 \* Repaired-production-only quiescence proof over the same shutdown witness.
 \* Beyond the shared environment / forwarder fairness above, assume the
 \* owner-side merged drain, app release, and lifecycle-completion actions that
-\* stay continuously enabled are eventually scheduled. This is stronger than
-\* the fairness-free safety twins and is only used to show that the repaired
+\* stay continuously enabled are eventually scheduled. That a ring aborts
+\* connections it has handed out is only assumed after unbind, for disposal. This
+\* is stronger than the fairness-free safety twins and is only used to show that the repaired
 \* production behavior can reach full quiescence without relying on
 \* post-unbind app reads.
 ShutdownQuiescenceLiveSpec ==
@@ -906,10 +915,8 @@ ShutdownQuiescenceLiveSpec ==
     /\ \A w \in Workers : WF_Vars(ForwarderCompleteNatural(w))
     /\ \A w \in Workers : WF_Vars(ForwardCancelTransit(w))
     /\ WF_Vars(AnyAbortWorkerLive)
-    /\ \A w \in Workers : WF_Vars(WorkerAbortTransit(w))
-    /\ \A w \in Workers : WF_Vars(WorkerAbortQueuedHead(w))
     /\ \A w \in Workers : WF_Vars(DrainMergedHead(w))
-    /\ WF_Vars(AnyAbortApp)
+    /\ WF_Vars(listenerPhase = "unbound" /\ AnyAbortApp)
     /\ WF_Vars(AnyAppRelease)
     /\ \A w \in Workers : WF_Vars(CompleteWorkerUnbind(w))
     /\ WF_Vars(CompleteMerged)
@@ -988,8 +995,13 @@ DroppedRefsSeparate ==
 DroppedRefsNeverMerged ==
     droppedRefs \cap SeqToSet(forwardHistory) = {}
 
+\* Only with FixDrainOnUnbind = FALSE: the older worker closed everything first.
 UnboundHasNoLiveConnections ==
     listenerPhase \in {"unbound", "disposed"} => NoLiveConnections
+
+\* After unbind no connection the application did not receive stays open.
+UnboundLeavesOnlyAppConnections ==
+    listenerPhase = "unbound" => \A c \in Connections : connState[c] = "live" => c \in appOwned
 
 DisposedQuiescesListenerLocations ==
     listenerPhase = "disposed" => AllConnectionLocationsQuiesced

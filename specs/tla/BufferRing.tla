@@ -1,63 +1,56 @@
 ---- MODULE BufferRing ----
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
-\* Phase 3 traceability / scope.
+\* Phase 3 traceability / scope (names, not line numbers).
 \*
 \* Init models the post-constructor state after successful provided-buffer-ring
 \* registration and initial fill in:
-\*   - src/Kestrel.Transport.IoUring/ProvidedBufferRing.cs:31-87
+\*   - src/Kestrel.Transport.IoUring/ProvidedBufferRing.cs
 \*     (ProvidedBufferRing ctor, AddBuffer, CommitTail)
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:939-955
-\*     (initial SubmitBufferRingRecv from accept path)
 \*
 \* ArmRecv and RetryArmRecv abstract successful provided-buffer recv submits from:
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnection.cs:238-258
-\*     (SubmitBufferRingRecv)
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:520-548
-\*     (DrainRecvResubmitQueue)
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:570-605
-\*     (RetryFailedRecvs)
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:1019-1025,
-\*     1075-1082, 1127-1135
-\*     (HandleRecv and HandleCancel rearm call sites)
+\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnection.cs
+\*     (CanArmReceive, SubmitBufferRingRecv)
+\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs
+\*     (ArmReceive, called when a connection is accepted, when a completion or a
+\*      settled flush leaves it without a receive, and when a cancel completes)
+\*   - src/Kestrel.Transport.IoUring/Transport/ListenerRecvRetryState.cs
+\*     (ProcessRecvRetry)
 \*
 \* KernelSelectAvailableBuffer, KernelCompleteSelected, PublishCompletion,
 \* LoseCompletionToOverflow, and StartTransportProcessing abstract the recv CQE
 \* path:
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:690-732
-\*     (ProcessCompletions, CQ overflow fail-safe)
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:746-790
-\*     (DispatchCompletion)
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:976-1083
-\*     (HandleRecv, F_BUFFER / bid extraction and processing)
-\*   - src/Kestrel.Transport.IoUring/Native/IoUringConstants.cs:88-93
+\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs
+\*     (ProcessCompletions with the CQ overflow fail-safe, DispatchCompletion,
+\*      HandleRecv: F_BUFFER / bid extraction and processing)
+\*   - src/Kestrel.Transport.IoUring/Native/IoUringConstants.cs
 \*     (IORING_CQE_F_BUFFER, IORING_CQE_BUFFER_SHIFT)
 \*
 \* FinishOpenDataContinue / Deferred / Close, FinishOpenTerminal, and
 \* FinishClosingOrStale abstract:
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnection.cs:285-364
-\*     (OnRecvCompleteFromBuffer, WriteAndFlushRecvData, ResumeReceiveAfterFlush)
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:976-1083
-\*     (open, terminal, closing, and stale provided-buffer recv handling)
+\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnection.cs
+\*     (OnReceived, WriteAndFlush, ResumeReceiveAfterFlush, EndReceive)
+\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs
+\*     (HandleRecv, HandleRecvWithoutData)
 \*
 \* ObserveEnobufs, ObserveRecvCanceled, HandleCancelCompletion,
 \* ObserveTerminalNoBufferCompletion, and ResolveDeferred* abstract the
 \* control-only completion / wakeup paths that do not carry a provided-buffer
 \* bid:
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:520-548
-\*     (DrainRecvResubmitQueue)
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:570-605
-\*     (RetryFailedRecvs)
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:1005-1027
-\*     (ENOBUFS / ECANCELED handling)
-\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:1121-1138
-\*     (HandleCancel)
+\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs
+\*     (DrainRecvResubmitQueue, RetryFailedRecvs, HandleRecvWithoutData,
+\*      DispatchCompletion for a cancel)
+\*
+\* connState is the receiving side of docs/LIFECYCLE.md, all that matters to a
+\* buffer: "open" while receiving, "closing" once receiving has ended for any
+\* reason (completions only return their buffer from then on), "closed" once the
+\* connection is finalized. Receiving ends without waiting for a completion.
 \*
 \* RequestClose, FinalizeClose, ObserveQuiescence, Quarantine, CloseRingFd and
-\* UnmapBufferRing abstract close and shutdown cleanup:
+\* UnmapBufferRing abstract the end of receiving and shutdown cleanup:
 \*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs
-\*     (BeginCloseConnection, TryFinalizeClose, ShutdownSocket;
-\*      DrainKernelOperations, Quarantine, DisposeAsync)
+\*     (ApplyShutdown, OnReceiveEnded, TryFinalize;
+\*      DrainKernelOperations, Quarantine, DisposeCoreAsync)
 \*   - src/Kestrel.Transport.IoUring/Ring.cs
 \*     (OutstandingOperations ledger, SealSubmissions, Dispose closes the ring fd)
 \*   - src/Kestrel.Transport.IoUring/ProvidedBufferRing.cs
@@ -80,8 +73,9 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \*      and the separate cancel-retry set are excluded. recvRetryPending only
 \*      abstracts listener `_recvRetrySet`; direct ArmRecv does not clear it,
 \*      RetryArmRecv models its eventual successful retry, and RetryDropStale
-\*      abstracts RetryFailedRecvs removing stale entries after close or after a
-\*      direct rearm already restored recvInFlight.
+\*      abstracts RetryFailedRecvs removing entries that receiving's end, a direct
+\*      rearm, a cancel or a paused flush has overtaken: each of the last three
+\*      arms the receive itself when it is done.
 \*   7. IoUringRing.tla already models CQ overflow observation and fail-fast.
 \*      This phase keeps only the single-connection ownership effect of a
 \*      dropped buffer-bearing CQE via cqOverflowLost; such a completion can
@@ -206,12 +200,7 @@ CanArmRecv ==
 
 CanRetryArmRecv ==
     /\ recvRetryPending
-    /\ ringRegistered
-    /\ ~ringFdClosed
-    /\ ~ringUnmapped
-    /\ teardown = "live"
-    /\ connState = "open"
-    /\ ~recvInFlight
+    /\ CanArmRecv
 
 Vars ==
     << ringRegistered,
@@ -261,7 +250,7 @@ Init ==
     /\ recvRetryPending = FALSE
     /\ connState = "open"
 
-\* Successful direct submit from HandleRecv/HandleCancel/DrainRecvResubmitQueue.
+\* The listener's ArmReceive.
 \* A stale retry-set membership can survive this direct rearm until a later
 \* RetryDropStale sweep removes it.
 ArmRecv ==
@@ -290,8 +279,7 @@ ArmRecv ==
            recvRetryPending,
            connState >>
 
-\* Successful retry from listener _recvRetrySet. This deliberately ignores
-\* recvRearmPending and recvCancelPending to match RetryFailedRecvs.
+\* Successful retry from listener _recvRetrySet (ProcessRecvRetry).
 RetryArmRecv ==
     /\ CanRetryArmRecv
     /\ recvInFlight' = TRUE
@@ -318,11 +306,11 @@ RetryArmRecv ==
            recvCancelPending,
            connState >>
 
-\* RetryFailedRecvs also drops stale retry-set entries when the connection is
-\* already closing/closed or a direct rearm has already restored recvInFlight.
+\* RetryFailedRecvs also drops retry-set entries that something else has
+\* overtaken. After a paused flush or a cancel the receive is armed by ArmRecv.
 RetryDropStale ==
     /\ recvRetryPending
-    /\ (connState # "open" \/ recvInFlight)
+    /\ (connState # "open" \/ recvInFlight \/ recvRearmPending \/ recvCancelPending)
     /\ recvRetryPending' = FALSE
     /\ UNCHANGED
         << ringRegistered,
@@ -603,8 +591,9 @@ FinishOpenDataDeferred(b) ==
            recvRetryPending,
            connState >>
 
-\* Open connection, positive recv, but pipe write/flush/backpressure closes the
-\* transport after the buffer is recycled in the finally block.
+\* Open connection, positive recv, but receiving ends: the application completed
+\* its reader, or a backpressure limit shut the connection down. The buffer is
+\* recycled in the finally block either way.
 FinishOpenDataClose(b) ==
     /\ processing = b
     /\ connState = "open"
@@ -633,8 +622,8 @@ FinishOpenDataClose(b) ==
            recvCancelPending,
            recvCancelIssued >>
 
-\* Provided-buffer recv completed with result<=0, so the connection starts close
-\* after returning the buffer.
+\* Provided-buffer recv completed with result<=0: the buffer is returned and
+\* receiving ends.
 FinishOpenTerminal(b) ==
     /\ processing = b
     /\ connState = "open"
@@ -663,8 +652,9 @@ FinishOpenTerminal(b) ==
            recvCancelPending,
            recvCancelIssued >>
 
-\* Closing or already-removed connection: a stale/closing F_BUFFER CQE still
-\* recycles its bid once, but transport processing is otherwise terminal.
+\* Receiving has ended: the completion still recycles its bid once and does nothing
+\* else. A finalized connection has none left (FinalizedHasNoBufferOutstanding);
+\* DispatchCompletion would recycle one that finds no connection as well.
 FinishClosingOrStale(b) ==
     /\ processing = b
     /\ connState \in {"closing", "closed"}
@@ -756,7 +746,7 @@ LoseRecycleBug(b) ==
            recvRetryPending,
            connState >>
 
-\* WaitForFlushThenRequestRecv / DrainRecvResubmitQueue continuation. Any
+\* AwaitPausedFlushAsync / DrainRecvResubmitQueue continuation. Any
 \* follow-up ArmRecv/RetryArmRecv happens as a separate action.
 ResolveDeferredContinue ==
     /\ connState = "open"
@@ -785,8 +775,8 @@ ResolveDeferredContinue ==
            recvRetryPending,
            connState >>
 
-\* Deferred flush can also fail and request close after the buffer was already
-\* recycled. Closing immediately removes the connection from recv-retry state.
+\* The settled flush can also end receiving, after the buffer was already recycled.
+\* That removes the connection from recv-retry state.
 ResolveDeferredClose ==
     /\ connState = "open"
     /\ recvRearmPending
@@ -814,7 +804,7 @@ ResolveDeferredClose ==
            recvCancelPending,
            recvCancelIssued >>
 
-\* HandleRecv saw ECANCELED for the live multishot recv. The separate cancel CQE
+\* HandleRecvWithoutData saw ECANCELED for the live multishot recv. The separate cancel CQE
 \* may have arrived earlier or may still be pending.
 ObserveRecvCanceled ==
     /\ ringRegistered
@@ -879,8 +869,10 @@ HandleCancelCompletion ==
            recvRetryPending,
            connState >>
 
-\* External or transport-triggered close request enters the closing state and
-\* removes the connection from listener recv-retry state.
+\* A shutdown (abort, or the send loop's end) ends receiving directly, with or
+\* without a receive in flight, and removes the connection from recv-retry state.
+\* The cancel that goes with an abort is not modelled: once receiving has ended, the
+\* receive may end at any time here (ObserveTerminalNoBufferCompletion).
 RequestClose ==
     /\ connState = "open"
     /\ connState' = "closing"
@@ -941,12 +933,17 @@ ObserveTerminalNoBufferCompletion ==
            recvRearmPending,
            recvCancelPending >>
 
-\* TryFinalizeClose removes the live connection even if stale CQEs with F_BUFFER
-\* may still exist in completionBacklog/cqOwned and be recycled later.
+\* TryFinalize: only when nothing is outstanding, so every completion finds its
+\* connection. The kernel posts a multishot receive's completions in order, the
+\* final one last; PublishCompletion does not keep that order, so the guard names
+\* what must be gone by then.
 FinalizeClose ==
     /\ connState = "closing"
     /\ ~recvInFlight
     /\ ~recvCancelPending
+    /\ selected = {}
+    /\ completionBacklog = {}
+    /\ cqOwned = {}
     /\ processing = NoBuffer
     /\ connState' = "closed"
     /\ recvRetryPending' = FALSE
@@ -1308,6 +1305,14 @@ QuiescenceStopsRecv ==
         /\ recvInFlight = FALSE
         /\ ~recvCancelPending
         /\ connState # "open"
+
+\* F1 (docs/LIFECYCLE.md) for buffers.
+FinalizedHasNoBufferOutstanding ==
+    connState = "closed" =>
+        /\ selected = {}
+        /\ completionBacklog = {}
+        /\ cqOwned = {}
+        /\ processing = NoBuffer
 
 \* A quarantined ring is never closed or released.
 QuarantineReleasesNothing ==

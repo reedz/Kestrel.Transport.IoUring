@@ -86,13 +86,30 @@ load_config_catalog() {
     EXPECTED_MIN_DISTINCT["$cfg"]="$min_distinct"
   done <<'CATALOG'
 # cfg|outcome|label|kind|target|min_distinct
-BufferRing_CorrectedExhaustive.cfg|pass|exhaustive safety|pass|TypeOK, ExclusiveNonRingOwners, AllBufferConservation, ValidCompletionSemantics, RingAvailabilityAccounting, RingCapacityAndTail, CqCapacity, QuiescenceMeansNoKernelOwners, QuiescenceStopsRecv, NoLiveBuffersAfterUnmap, NoUnmapBeforeQuiescence, NoUnmapBeforeRingClosed, QuarantineReleasesNothing, NoRingCloseBeforeQuiescence|1000
+# Connections between the kernel's accept and the application, with an unbind and
+# a disposal at the same time. The mutation is the older unbind, which left
+# connections parked for a full accept channel connected.
+AcceptDelivery_CorrectedLiveness.cfg|pass|exhaustive liveness|pass|UndeliveredEventuallySettles, UnbindEventuallyCompletes, DisposeEventuallyClosesEverything|400
+AcceptDelivery_CorrectedSafety.cfg|pass|exhaustive safety|pass|TypeOK, OneHolder, DeliveredIsNeverDiscarded, ParkedOnlyWhilePaused, UnbindLeavesOnlyAcceptableConnections|3000
+AcceptDelivery_KeepParkedExpectedViolation.cfg|violation|exhaustive safety|invariant|UnbindLeavesOnlyAcceptableConnections|50
+BufferRing_CorrectedExhaustive.cfg|pass|exhaustive safety|pass|TypeOK, ExclusiveNonRingOwners, AllBufferConservation, ValidCompletionSemantics, RingAvailabilityAccounting, RingCapacityAndTail, CqCapacity, QuiescenceMeansNoKernelOwners, QuiescenceStopsRecv, NoLiveBuffersAfterUnmap, NoUnmapBeforeQuiescence, NoUnmapBeforeRingClosed, QuarantineReleasesNothing, FinalizedHasNoBufferOutstanding, NoRingCloseBeforeQuiescence|1000
 BufferRing_CorrectedLiveness.cfg|pass|focused liveness|pass|ReceiveEventuallyRearmable|2000
-BufferRing_CorrectedSafety.cfg|pass|exhaustive safety|pass|TypeOK, ExclusiveNonRingOwners, AllBufferConservation, ValidCompletionSemantics, RingAvailabilityAccounting, RingCapacityAndTail, CqCapacity, QuiescenceMeansNoKernelOwners, QuiescenceStopsRecv, NoLiveBuffersAfterUnmap, NoUnmapBeforeQuiescence, NoUnmapBeforeRingClosed, QuarantineReleasesNothing, NoRingCloseBeforeQuiescence|1000
+BufferRing_CorrectedSafety.cfg|pass|exhaustive safety|pass|TypeOK, ExclusiveNonRingOwners, AllBufferConservation, ValidCompletionSemantics, RingAvailabilityAccounting, RingCapacityAndTail, CqCapacity, QuiescenceMeansNoKernelOwners, QuiescenceStopsRecv, NoLiveBuffersAfterUnmap, NoUnmapBeforeQuiescence, NoUnmapBeforeRingClosed, QuarantineReleasesNothing, FinalizedHasNoBufferOutstanding, NoRingCloseBeforeQuiescence|1000
 BufferRing_DoubleRecycleExpectedViolation.cfg|violation|focused safety|invariant|AllBufferConservation|10
 BufferRing_LoseRecycleExpectedViolation.cfg|violation|focused safety|invariant|AllBufferConservation|10
 BufferRing_UnmapBeforeRingCloseExpectedViolation.cfg|violation|focused safety|invariant|NoUnmapBeforeRingClosed|2
 BufferRing_FreeWithoutQuiescenceExpectedViolation.cfg|violation|focused safety|invariant|NoLiveBuffersAfterUnmap|5
+# One connection from accept to finalization (docs/LIFECYCLE.md). The mutations are
+# the transport completing the application's output writer, a shutdown that waits
+# for a completion to end receiving, and one that does not cancel the receive.
+ConnectionLifecycle_CorrectedReasons.cfg|pass|exhaustive safety|pass|ShutdownReasonWins, FirstReasonWins, EndOfReceivingDoesNotShutDown|40000
+ConnectionLifecycle_CorrectedReceiveLiveness.cfg|pass|exhaustive liveness|pass|ShutdownEventuallyFinalizes, DisposeEventuallyFinalizes, ReceiveEventuallyArmed|4000
+ConnectionLifecycle_CorrectedSafety.cfg|pass|exhaustive safety|pass|TypeOK, HeldBlockNeverReturned, OnlyApplicationCompletesOutput, SendMemoryStaysUntilCompletion, FinalizedMeansNothingOutstanding, NoSendAfterShutdown, ArmsOnlyWhenAllowed, EndedReceiveIsNotRetried, InputCompletedOnce, EofFollowsItsData, GracefulMeansEverythingSent, ShutdownIsRecordedBeforeItIsApplied|150000
+ConnectionLifecycle_CorrectedSendLiveness.cfg|pass|exhaustive liveness|pass|ShutdownEventuallyFinalizes, DisposeEventuallyFinalizes, OutputEventuallySent|1000
+ConnectionLifecycle_CorrectedSingleShotSafety.cfg|pass|exhaustive safety|pass|TypeOK, HeldBlockNeverReturned, OnlyApplicationCompletesOutput, SendMemoryStaysUntilCompletion, FinalizedMeansNothingOutstanding, NoSendAfterShutdown, ArmsOnlyWhenAllowed, EndedReceiveIsNotRetried, InputCompletedOnce, EofFollowsItsData, GracefulMeansEverythingSent, ShutdownIsRecordedBeforeItIsApplied|4000
+ConnectionLifecycle_EndReceiveOnlyOnCompletionExpectedViolation.cfg|violation|exhaustive liveness|temporal|ShutdownEventuallyFinalizes|100
+ConnectionLifecycle_NoCancelAfterShutdownExpectedViolation.cfg|violation|exhaustive liveness|temporal|ShutdownEventuallyFinalizes|300
+ConnectionLifecycle_TransportCompletesWriterExpectedViolation.cfg|violation|exhaustive safety|invariant|HeldBlockNeverReturned|20
 IoUringRing_CorrectedLiveness.cfg|pass|exhaustive liveness|pass|FlushedRequestsEventuallySubmitted|5
 IoUringRing_CorrectedOverflowFailSafe.cfg|pass|focused liveness|pass|OverflowEventuallyFailsSafe|5
 IoUringRing_CorrectedSafety.cfg|pass|exhaustive safety|pass|TypeOK, SqCursorRelation, CqCursorRelation, SqNoOverwrite, CqNoOverwrite, SqExactAccounting, CqExactAccounting|5
@@ -103,11 +120,11 @@ IoUringRing_FixEnterSubmitBudgetOnlyExpectedViolation.cfg|violation|focused live
 Listener_AcceptFocused.cfg|pass|focused safety|pass|TypeOK, SlotPartition, FdAccounting|20000
 Listener_CancelRetryLiveness.cfg|pass|focused liveness|pass|EventuallyCancelRetryIssued, CancelRetryIssuedFromOrigin, CancelRetryEventuallySafe|10
 Listener_CloseRelease.cfg|pass|focused liveness|pass|CloseEventuallyReleasesSlot|5
-Listener_CloseReuseReachability.cfg|pass|focused liveness|pass|EventuallyStaleRecvDispatch, EventuallyFixedFileConnection, EventuallyRecvTokenObserved, EventuallySlotReleased, EventuallySlotReused|10
+Listener_CloseReuseReachability.cfg|pass|focused liveness|pass|EventuallyFixedFileConnection, EventuallyRecvTokenObserved, EventuallySlotReleased, EventuallySlotReused|10
 Listener_CorrectedLifecycle.cfg|pass|focused liveness|pass|UnbindEventuallyStops, DisposeEventuallyClosesRing|20
 Listener_CorrectedLiveness.cfg|pass|focused liveness|pass|SendRetryEventuallyResumes|5000
 Listener_CorrectedReceiveLiveness.cfg|pass|focused liveness|pass|ReceiveRetryPassEventuallyArms|5
-Listener_CorrectedSafety.cfg|pass|focused safety|pass|TypeOK, SlotPartition, RecvArmedHasLiveFdRef, ReleasedSlotsNoLiveHandles, ReleasedSlotsNoCancelRetryReference, GenerationSafeDispatch, FixedFileSafety, RecvTokenOrder, CancelRetryTracksRecvEpoch, NoStaleDeferredReference, NoStaleRetryCrossGeneration, FdAccounting, RingCloseAfterDisposeDrain|10
+Listener_CorrectedSafety.cfg|pass|focused safety|pass|TypeOK, SlotPartition, RecvArmedHasLiveFdRef, ReleasedSlotsNoLiveHandles, ReleasedSlotsNoCancelRetryReference, GenerationSafeDispatch, CompletionsFindTheirConnection, OnlyApplicationCompletesOutput, EndedSendLoopHasShutDown, EndedReceiveIsNotRetried, FixedFileSafety, RecvTokenOrder, CancelRetryTracksRecvEpoch, NoStaleDeferredReference, NoStaleRetryCrossGeneration, FdAccounting, RingCloseAfterDisposeDrain|5000
 # Listener accept-retry park twins: the focused body must execute the real
 # accepted-fd rearm miss, later SQ-space recovery, and the real LoopWaitDecision;
 # the twin differs only by FixAcceptRetryPark.
@@ -128,7 +145,8 @@ Listener_FixCancelRetryPassGateExpectedViolation.cfg|violation|focused liveness|
 # and the distinct-state floor prevents the witness from collapsing into a
 # vacuous no-dispose model.
 Listener_FixDisposeAcceptedCqeLeakCorrected.cfg|pass|focused safety|pass|TypeOK, SlotPartition, FdAccounting, RingCloseAfterDisposeDrain|9
-Listener_FixDisposeAcceptedCqeLeakExpectedViolation.cfg|violation|focused safety|invariant|FdAccounting|9
+# (The floor is 8: TLC finds the violation after 8 states with one worker, 9 with two.)
+Listener_FixDisposeAcceptedCqeLeakExpectedViolation.cfg|violation|focused safety|invariant|FdAccounting|8
 # Listener hidden-overflow dispose twins: the focused setup leaves one
 # accepted fd visible in cqQueue and a bounded hidden overflow backlog of
 # accepted fds outside the visible CQ snapshot. The twin differs only by
@@ -160,11 +178,13 @@ Listener_FixRetryPassParkCorrected.cfg|pass|focused liveness|pass|ReceiveRetryPa
 Listener_FixRetryPassParkExpectedViolation.cfg|violation|focused liveness|temporal|ReceiveRetryPassEventuallyArms|10
 Listener_FixStaleCancelSetOnCloseCorrected.cfg|pass|focused safety|pass|TypeOK, SlotPartition, ReleasedSlotsNoCancelRetryReference, NoStaleRetryCrossGeneration, GenerationSafeDispatch, FixedFileSafety, FdAccounting|10
 Listener_FixStaleCancelSetOnCloseExpectedViolation.cfg|violation|focused safety|invariant|ReleasedSlotsNoCancelRetryReference|5
-Listener_LifecycleFocused.cfg|pass|focused safety|pass|TypeOK, SlotPartition, FdAccounting, RingCloseAfterDisposeDrain, UnbindAloneKeepsLoopRunning|5000
-Listener_RecvFocused.cfg|pass|focused safety|pass|TypeOK, SlotPartition, FixedFileSafety, RecvTokenOrder, FdAccounting|200
+Listener_LifecycleFocused.cfg|pass|focused safety|pass|TypeOK, SlotPartition, FdAccounting, RingCloseAfterDisposeDrain, UnbindAloneKeepsLoopRunning, CompletionsFindTheirConnection, OnlyApplicationCompletesOutput, EndedSendLoopHasShutDown, EndedReceiveIsNotRetried|5000
+Listener_RecvFocused.cfg|pass|focused safety|pass|TypeOK, SlotPartition, FixedFileSafety, RecvTokenOrder, CompletionsFindTheirConnection, EndedReceiveIsNotRetried, FdAccounting|100000
 Listener_RecvResubmitFocused.cfg|pass|focused liveness|pass|EventuallyRecvResubmitDrainRearms|2
-Listener_SendFocused.cfg|pass|focused safety|pass|TypeOK, SlotPartition, SendTokenOrder, SendPinSafety, FdAccounting|5000
-MultiListener_CorrectedSafety.cfg|pass|exhaustive safety|pass|TypeOK, OwnershipPartition, BoundedChannels, SharedAdmissionBound, TotalCapacityExact, RemainderAllocation, MergedCapacityWithinSourceBound, UniqueForwardHistory, ClosedRefsTerminal, DroppedRefsSeparate, DroppedRefsNeverMerged, UnboundHasNoLiveConnections, DisposedQuiescesListenerLocations, DisposedHasNoDroppedRefs|20000
+Listener_SendFocused.cfg|pass|focused safety|pass|TypeOK, SlotPartition, SendTokenOrder, SendPinSafety, CompletionsFindTheirConnection, OnlyApplicationCompletesOutput, EndedSendLoopHasShutDown, FdAccounting|5000
+# Unbind and disposal with one accepted connection in the accept channel and one parked.
+Listener_UndeliveredFocused.cfg|pass|focused safety|pass|TypeOK, SlotPartition, FdAccounting, RingCloseAfterDisposeDrain, UnbindAloneKeepsLoopRunning, CompletionsFindTheirConnection, OnlyApplicationCompletesOutput, EndedSendLoopHasShutDown, EndedReceiveIsNotRetried|5000
+MultiListener_CorrectedSafety.cfg|pass|exhaustive safety|pass|TypeOK, OwnershipPartition, BoundedChannels, SharedAdmissionBound, TotalCapacityExact, RemainderAllocation, MergedCapacityWithinSourceBound, UniqueForwardHistory, ClosedRefsTerminal, DroppedRefsSeparate, DroppedRefsNeverMerged, UnboundLeavesOnlyAppConnections, DisposedQuiescesListenerLocations, DisposedHasNoDroppedRefs|20000
 MultiListener_CurrentSourceSafety.cfg|pass|exhaustive safety|pass|TypeOK, OwnershipPartition, BoundedChannels, SharedAdmissionBound, TotalCapacityExact, RemainderAllocation, MergedCapacityWithinSourceBound, UniqueForwardHistory, ClosedRefsTerminal, DroppedRefsSeparate, DroppedRefsNeverMerged, UnboundHasNoLiveConnections|50000
 # MultiListener shutdown-drain twins: the focused body must execute the real
 # WorkerAbortQueuedHead and ForwardCancelTransit actions under both flags; only
@@ -178,6 +198,9 @@ MultiListener_FixDrainOnUnbindCorrectedQuiescence.cfg|pass|focused liveness|pass
 MultiListener_FixDrainOnUnbindLateCompleteExpectedViolation.cfg|violation|focused liveness|temporal|DisposeEventuallyQuiesces|850
 MultiListener_FixDrainOnUnbindExpectedViolation.cfg|violation|focused safety|invariant|DisposedHasNoDroppedRefs|2000
 MultiListener_ForwardProgress.cfg|pass|focused liveness|pass|EventuallyInTransitWitness, EventuallyMergedWitness, TransitEventuallyAccepted|2
+# The pipe scheduler's wake signal: a full fence, and the older release store.
+SchedulerWake_CorrectedSafety.cfg|pass|exhaustive safety|pass|TypeOK, NoItemWithoutWake|800
+SchedulerWake_ReleaseStoreExpectedViolation.cfg|violation|exhaustive safety|invariant|NoItemWithoutWake|30
 # Teardown drain (NEW-01/NEW-02): memory handed to the kernel is released only
 # after the operation ledger is observed at zero; otherwise quarantine. The
 # mutations are the pre-fix trust-close order, free-after-timeout, and a ledger

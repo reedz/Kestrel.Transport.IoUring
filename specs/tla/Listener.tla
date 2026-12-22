@@ -3,70 +3,48 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 \* Phase 4 listener / connection / scheduler model.
 \*
-\* Traceability to the current implementation:
-\*   - Listener slot allocation, generation tagging, accept, completion
-\*     dispatch, retry sets, eventfd wake/rearm, close/finalize, unbind, and
-\*     dispose are abstracted from
-\*     src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:
-\*       constructor, Bind, SetConnection, RemoveConnection, SubmitAccept,
-\*       SubmitEventFdRead, WakeIoLoop, RequestRecvResubmit, RequestClose,
-\*       RequestSendRetry, RunIoLoop, DrainRecvResubmitQueue,
-\*       DrainCloseRequestQueue, RetryFailedRecvs, RetryControlOperations,
-\*       ResumeSendRetries, FailRing, ProcessCompletions,
-\*       DispatchCompletion, HandleAccept, HandleRecv, HandleCancel,
-\*       HandleSend, BeginCloseConnection, TryFinalizeClose, UnbindAsync,
-\*       and DisposeAsync. Shared retry-timer cleanup / eventfd teardown
-\*       ordering helpers are factored in
-\*       src/Kestrel.Transport.IoUring/Transport/ListenerDisposeCleanup.cs
-\*       via DisposeRetryTimerAsync,
-\*       DisposeRetryTimersThenRunEventFdTeardownAsync, and
-\*       RunAfterRetryTimersAsync. Listener-owned eventfd wake publication /
-\*       close wiring is factored in
-\*       src/Kestrel.Transport.IoUring/Transport/ListenerEventFdWakeState.cs
-\*       via Wake and CloseAsync. Timer-callback quiescence and eventfd
-\*       publisher teardown remain runtime obligations rather than formal step
-\*       relations here. Close-finalization cleanup sequencing is factored in
-\*       src/Kestrel.Transport.IoUring/Transport/ListenerCloseFinalization.cs
-\*       via Run.
-\*   - Listener-owned recv retry / cancel-retry slot state is abstracted from
-\*     src/Kestrel.Transport.IoUring/Transport/ListenerRecvRetryState.cs and
-\*     src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:
-\*       queue/origin bookkeeping, recv-retry-gated cancel-pass entry,
-\*       ProcessRecvCancelRetry's live generation+recv-epoch gate, and
-\*       OnConnectionReleased's final-release purge (ListenerRecvRetryState.cs
-\*       7-215; IoUringConnectionListener.cs 569-575).
-\*   - Listener-owned send retry state is abstracted from
-\*     src/Kestrel.Transport.IoUring/Transport/ListenerSendRetryState.cs and
-\*     src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:
-\*       request-time queue/wake wiring and current-generation resume selection
-\*       (ListenerSendRetryState.cs 1-72; IoUringConnectionListener.cs 383-625).
-\*   - Listener-owned eventfd read rearm / retry / wait state is abstracted from
+\* The contract for connections is docs/LIFECYCLE.md. This module keeps what a
+\* listener with several slots, a bounded submission queue and a parking loop adds
+\* to it; how one connection ends is ConnectionLifecycle.tla, and how an accepted
+\* connection reaches the application or is discarded is AcceptDelivery.tla.
+\*
+\* Traceability to the current implementation (names, not line numbers):
+\*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:
+\*       Bind, SetConnection, RemoveConnection, SubmitAccept, SubmitEventFdRead,
+\*       WakeIoLoop, RequestRecvResubmit, RequestShutdown, RequestSendRetry,
+\*       RunIoLoop, ProcessLifecycleCommands, FlushPendingAccepts,
+\*       DiscardParkedAccepts, DrainShutdownRequests, DrainRecvResubmitQueue,
+\*       ApplyShutdown, OnReceiveEnded, CancelReceive, ArmReceive,
+\*       RetryFailedRecvs, RetryControlOperations, ResumeSendRetries, FailRing,
+\*       ProcessCompletions, DispatchCompletion, HandleAccept, AcceptConnection,
+\*       DeliverAccepted, HandleRecv, HandleRecvWithoutData, TryFinalize,
+\*       AcceptAsync, UnbindAsync, and DisposeAsync / DisposeCoreAsync.
+\*   - Receive retry and cancel-retry state:
+\*     src/Kestrel.Transport.IoUring/Transport/ListenerRecvRetryState.cs
+\*       (RunRetryPass, ProcessRecvRetry, ProcessRecvCancelRetry with its
+\*       generation and receive-epoch gate, OnConnectionClosing, and the purge in
+\*       OnConnectionReleased).
+\*   - Send retry state:
+\*     src/Kestrel.Transport.IoUring/Transport/ListenerSendRetryState.cs
+\*       (RequestSendRetry and its wake, RunResumePass).
+\*   - Eventfd read rearm / retry / wait state:
 \*     src/Kestrel.Transport.IoUring/Transport/ListenerEventFdReadState.cs and
-\*     src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs:
-\*       eventfd read in-flight/retry tracking, explicit retry submission, and
-\*       the scheduler-work / retry-without-read-in-flight LoopWaitDecision
-\*       min_complete gate
-\*       (ListenerEventFdReadState.cs 1-59; IoUringConnectionListener.cs
-\*       328-364, 482-489, 602-605, 701-712, 765-770).
-\*   - Connection-side recv/send/close state is abstracted from
-\*     src/Kestrel.Transport.IoUring/Transport/IoUringConnection.cs:
-\*       user-data encoding and state fields (19-121), SubmitRecv /
-\*       SubmitBufferRingRecv / SubmitRecvCancel (215-272),
-\*       OnRecvCompleteFromBuffer / WriteAndFlushRecvData /
-\*       ResumeReceiveAfterFlush / OnRecvComplete /
-\*       WaitForFlushThenRequestRecv (280-472), send preparation / retry /
-\*       completion / send loop (474-665), close / abort handoff,
-\*       shutdown, and ring-closed force cleanup (703-795);
-\*       callback-safe abort cleanup is factored in
-\*       src/Kestrel.Transport.IoUring/Transport/ConnectionTransportAbort.cs
-\*       (1-52), and callback-safe socket close / unregister cleanup is
-\*       factored in
-\*       src/Kestrel.Transport.IoUring/Transport/ConnectionSocketClose.cs
-\*       (1-129).
+\*     ListenerIoLoopWaitPolicy.cs (GetMinComplete).
+\*   - Connection state:
+\*     src/Kestrel.Transport.IoUring/Transport/IoUringConnection.cs
+\*       (EncodeUserData, RecordShutdown, ApplyShutdown, CanArmReceive, SubmitRecv,
+\*       SubmitBufferRingRecv, SubmitRecvCancel, OnReceived,
+\*       ResumeReceiveAfterFlush, EndReceive, RunSendLoopAsync, CompleteSend,
+\*       ResumeSendRetry, Abort, DisposeAsync, Discard).
+\*   - Not modelled: retry-timer and eventfd teardown ordering
+\*     (ListenerDisposeCleanup.cs, ListenerEventFdWakeState.cs) and the close(2) /
+\*     fixed-file removal sequence (ConnectionSocketClose.cs); see item 11 below.
 \*   - Pipe-scheduler signal coalescing is abstracted from
-\*     src/Kestrel.Transport.IoUring/Transport/IoUringPipeScheduler.cs:13-79.
+\*     src/Kestrel.Transport.IoUring/Transport/IoUringPipeScheduler.cs. Every access
+\*     is sequentially consistent here; that the scheduler needs a full fence for
+\*     it is SchedulerWake.tla.
 \*   - Fixed-file slot allocation / reuse is abstracted from
-\*     src/Kestrel.Transport.IoUring/Ring.cs:225-311.
+\*     src/Kestrel.Transport.IoUring/Ring.cs (RegisterFd, UnregisterFd).
 \*
 \* Assumptions / exclusions / scope bounds:
 \*   1. This module does not re-model the full ring internals from
@@ -80,8 +58,8 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \*      buffer arithmetic.
 \*   3. Provided-buffer bid ownership is intentionally left to BufferRing.tla.
 \*      This phase only keeps the listener-visible effect of provided-buffer recv
-\*      CQEs: stale generation dispatch is ignored safely, and positive tokens
-\*      preserve write/pending order.
+\*      CQEs: positive tokens preserve write/pending order, and a completion that
+\*      arrives after receiving has ended changes nothing.
 \*   4. The accept channel stores generation-tagged slot references rather than
 \*      managed object identities. A stale dequeue therefore drops silently; the
 \*      downstream HTTP behavior of already-closed ConnectionContext instances is
@@ -94,7 +72,10 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \*      That is a state-space bound for TLC, not a production limit claim.
 \*   7. Focused Scenario values disable unrelated environment branches to keep
 \*      specific bug witnesses and subsystem coverage runs tractable while
-\*      reusing the same shared source-like actions from BaseInit.
+\*      reusing the same shared source-like actions from BaseInit. BaseInit is the
+\*      state after the loop's first submission: Bind prepares the first accept and
+\*      wake-up read, but the loop's own thread submits them, because the kernel
+\*      cancels a thread's requests when that thread exits.
 \*   8. The focused configs avoid direct state-setting bootstraps. When a
 \*      scenario uses a narrowed setup action, the action must refine a bounded
 \*      source prefix and preserve the same ownership invariants as each
@@ -110,19 +91,30 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \*      overflow-list mutation below additionally models a bounded backlog that
 \*      is not yet visible in cqQueue and may require extra bounded
 \*      materialize/drain rounds, but it still does not admit any unrelated
-\*      visible-only completion bursts to extend disposal.
-\*  11. CloseSocketFd's cancellation callback dispatch, fixed-file unregister,
-\*      socket close, listener finalize-slot release, BeginTransportAbort's
-\*      cancellation callback / cleanup sequence, and all retry-timer /
+\*      visible-only completion bursts to extend disposal. That drain belongs to
+\*      the ring's owner: loopPhase = "stopped" means that the loop has been left,
+\*      not that its thread has ended.
+\*  11. The ConnectionClosed callbacks (they run on the ThreadPool), fixed-file
+\*      unregister and socket close at finalization, and all retry-timer /
 \*      eventfd-publisher teardown ordering around
 \*      ListenerDisposeCleanup.DisposeRetryTimersThenRunEventFdTeardownAsync
 \*      and ListenerEventFdWakeState.Wake / CloseAsync stay entirely outside
 \*      this model. TLC does not model callback exceptions, logger throws, or
 \*      runtime coordination between timer callbacks, eventfd publishers, and
-\*      eventfd close; those runtime obligations are discharged only after
-\*      GREEN by ConnectionSocketCloseTests, ListenerCloseFinalizationTests,
-\*      ConnectionTransportAbortTests, ListenerDisposeCleanupTests, and
-\*      ListenerEventFdWakeStateTests.
+\*      eventfd close; those runtime obligations are covered by
+\*      ConnectionSocketCloseTests, ConnectionLifecycleTests,
+\*      ListenerDisposeCleanupTests, and ListenerEventFdWakeStateTests.
+\*  12. Two things the source does inline on the loop's thread are steps of their
+\*      own here: TryFinalize (LoopTryFinalize) and the end of the send loop
+\*      (LoopMaybeFinishSend). Other completions can come in between, which is more
+\*      than the source allows; the loop does not park before both are taken
+\*      (TopWorkDrained).
+\*  13. When a receive ends while its pipe is paused, the source first waits for the
+\*      cancelled flush; here receiving ends at once. A FIN behind a paused flush
+\*      stands for an error. Both are exact in ConnectionLifecycle.tla.
+\*  14. A paused accept (a full accept channel) is not re-armed, but a multishot
+\*      accept that is still armed goes on accepting: the cancel is in
+\*      AcceptDelivery.tla. Everything it accepts is parked.
 \*
 \* Compositional note:
 \*   Listener.tla does not mechanically refine IoUringRing.tla or BufferRing.tla.
@@ -195,9 +187,11 @@ ASSUME
     /\ DisposeOverflowGuaranteedProgress \in BOOLEAN
 
 Slots == 0..(SlotCount - 1)
-ConnStates == {"free", "open", "closing"}
+\* "open": receiving. "ended": receiving has ended, for any reason; sending may go on.
+\* A connection stays in its slot in both, until TryFinalize releases it: there is
+\* no separate set of closing connections.
+ConnStates == {"free", "open", "ended"}
 OpStates == {"none", "staged", "armed"}
-CloseKinds == {"app", "abort"}
 LoopPhases == {"top", "wait", "process", "after", "parked", "stopped"}
 NoToken == SlotCount + 2
 NoFile == SlotCount + 3
@@ -238,6 +232,7 @@ ScenarioWakeupShutdown == Scenario = "wakeup-shutdown"
 
 AcceptScenario ==
     \/ ScenarioAcceptFocused
+    \/ ScenarioWakeupShutdown
     \/ ScenarioRecvFocused
     \/ ScenarioSendFocused
     \/ ScenarioLifecycleFocused
@@ -296,6 +291,7 @@ SqSpaceScenario ==
     \/ ScenarioCloseRelease
 AcceptAppScenario ==
     \/ ScenarioAcceptFocused
+    \/ ScenarioLifecycleFocused
     \/ ScenarioSendFocused
     \/ ScenarioSendRetry
     \/ ScenarioEventFdWake
@@ -307,7 +303,7 @@ SendBranchesEnabled == SendScenario
 MgmtBranchesEnabled == CloseScenario
 
 WitnessAcceptMore(more) ==
-    IF ScenarioAcceptFocused
+    IF ScenarioAcceptFocused \/ ScenarioWakeupShutdown
         THEN TRUE
         ELSE ~more
 
@@ -324,9 +320,11 @@ PendingRecvBytes(q) == Len(q)
 AllowedCqeKinds == {"accept", "eventfd", "recv", "send", "cancel"}
 CqeOutcomes == {"fd", "einval", "delay", "retry", "ok", "sync", "deferred", "closed", "enobufs", "terminal", "ecanceled", "positive", "abort", "done"}
 ConnRef(slot, gen) == [slot |-> slot, gen |-> gen]
-CloseReq(slot, gen, kind) == [slot |-> slot, gen |-> gen, kind |-> kind]
+\* A paused flush that has settled. readerDone: it reported that the application
+\* completed its input reader.
+ResubmitReq(slot, gen, readerDone) == [slot |-> slot, gen |-> gen, readerDone |-> readerDone]
 IsConnRef(ref) == ref \in [slot : Slots, gen : 0..MaxConnGen]
-IsCloseReq(req) == req \in [slot : Slots, gen : 0..MaxConnGen, kind : CloseKinds]
+IsResubmitReq(req) == req \in [slot : Slots, gen : 0..MaxConnGen, readerDone : BOOLEAN]
 IsConnOwner(owner) ==
     \/ owner = OwnerFree
     \/ owner = OwnerListen
@@ -363,6 +361,16 @@ AcceptCqeSeq(fdSeq) ==
 
 InitFreeSlots == [i \in 1..SlotCount |-> SlotCount - i]
 
+\* Names that predate the lifecycle rework, and what they stand for now
+\* (docs/LIFECYCLE.md, IoUringConnection.cs):
+\*   appCloseIssued     ApplicationDisposed: DisposeAsync was called, by the
+\*                      application or by whoever discards an undelivered connection
+\*   abortIssued        a shutdown reason is recorded (_shutdown # null)
+\*   socketShutdown     ShutdownApplied: the wire action (FIN or RST) has happened
+\*   transportAborted   the send loop must stop: a send failed or the shutdown is applied
+\*   outputCompleted    the application completed its output writer; never the transport
+\*   closeRequestQueue  _shutdownRequestQueue: recorded shutdowns the loop has to apply
+\*   recvRearmPending   the input pipe is paused
 VARIABLES
     freeSlots,
     slotState,
@@ -434,7 +442,7 @@ VARIABLES
     availableRecvTokens,
     availableSendTokens,
     releasedConnFds,
-    acceptChannelDrops,
+    parkedAccepts,
     fileSlotOwner,
     nextFileSlot,
     freeFileSlots,
@@ -517,7 +525,7 @@ Vars ==
        availableRecvTokens,
        availableSendTokens,
        releasedConnFds,
-       acceptChannelDrops,
+       parkedAccepts,
        fileSlotOwner,
        nextFileSlot,
        freeFileSlots,
@@ -553,6 +561,42 @@ SqUsed ==
     + Cardinality({ s \in Slots : cancelInFlight[s] = "staged" })
 
 HasStagedOps == SqUsed > 0
+
+\* HasRecvInFlight, HasSendInFlight and RecvCancelPending are cleared when the
+\* loop handles the final completion, not when the kernel posts it: a request is
+\* outstanding while the kernel has it or its completion is still in queue q.
+CqeQueued(q, kind, slot) ==
+    \E i \in 1..Len(q) : q[i].kind = kind /\ q[i].slot = slot /\ q[i].gen = slotGen[slot]
+RecvOutstanding(q, slot) == recvArmed[slot] # "none" \/ CqeQueued(q, "recv", slot)
+SendOutstanding(q, slot) == sendInFlight[slot] # "none" \/ CqeQueued(q, "send", slot)
+CancelOutstanding(q, slot) == cancelInFlight[slot] # "none" \/ CqeQueued(q, "cancel", slot)
+
+\* RunSendLoopAsync leaves its loop: the application completed the output and
+\* everything was sent, a send failed, or the shutdown is applied.
+SendLoopCanEnd(slot) ==
+    /\ slotState[slot] # "free"
+    /\ ~sendLoopCompleted[slot]
+    /\ ~SendOutstanding(cqQueue, slot)
+    /\ \/ transportAborted[slot]
+       \/ outputCompleted[slot] /\ sendPending[slot] = << >> /\ ~sendWaitingRetry[slot]
+
+\* The condition of TryFinalize.
+CanFinalize(slot) ==
+    /\ slotState[slot] = "ended"
+    /\ sendLoopCompleted[slot]
+    /\ ~RecvOutstanding(cqQueue, slot)
+    /\ ~SendOutstanding(cqQueue, slot)
+    /\ ~CancelOutstanding(cqQueue, slot)
+
+\* ProcessLifecycleCommands on disposal: everything the application has not
+\* disposed is shut down, once the disposing thread has emptied the accept channel.
+MustForceClose(slot) ==
+    /\ disposeStarted
+    /\ acceptChannel = << >>
+    /\ slotState[slot] # "free"
+    /\ ~appCloseIssued[slot]
+    /\ ~socketShutdown[slot]
+
 ArmOpState(op) == IF op = "staged" THEN "armed" ELSE op
 ArmPerSlot(opState) == [s \in Slots |-> ArmOpState(opState[s])]
 
@@ -561,19 +605,8 @@ TopWorkDrained ==
     /\ sendReady = {}
     /\ closeRequestQueue = << >>
     /\ recvResubmitQueue = << >>
-    /\ ~\E s \in Slots :
-            /\ slotState[s] # "free"
-            /\ ~sendLoopCompleted[s]
-            /\ outputCompleted[s]
-            /\ sendPending[s] = << >>
-            /\ sendInFlight[s] = "none"
-            /\ ~sendWaitingRetry[s]
-    /\ ~\E s \in Slots :
-            /\ slotState[s] = "closing"
-            /\ sendLoopCompleted[s]
-            /\ sendInFlight[s] = "none"
-            /\ cancelInFlight[s] = "none"
-    /\ ~(disposeStarted /\ \E s \in Slots : slotState[s] = "open" /\ ~abortIssued[s])
+    /\ ~\E s \in Slots : SendLoopCanEnd(s) \/ CanFinalize(s) \/ MustForceClose(s)
+    /\ parkedAccepts = << >> \/ ~(stopping \/ Len(acceptChannel) < AcceptQueueCapacity)
 
 AcceptRearmEnabled ==
     \/ ScenarioAcceptFocused
@@ -635,6 +668,7 @@ AcceptRetryDueNow ==
     /\ acceptRetryRequired
     /\ acceptArmed = "none"
     /\ ~stopping
+    /\ parkedAccepts = << >>
     /\ acceptRetryDue
 
 RetryPassDueNow ==
@@ -655,40 +689,70 @@ OverflowVarsUnchanged ==
     /\ disposeOverflowTrackedFds' = disposeOverflowTrackedFds
     /\ disposeOverflowPreDrainEnterCount' = disposeOverflowPreDrainEnterCount
 
-CanSubmitRecv(slot) ==
+\* CanArmReceive (IoUringConnection.cs) is ReceiveIdle and ~recvRearmPending. That
+\* the shutdown is not applied follows from "open". A FIN deferred behind a paused
+\* flush is in ConnectionLifecycle.tla only.
+ReceiveIdle(q, slot) ==
     /\ slotState[slot] = "open"
-    /\ recvArmed[slot] = "none"
-    /\ cancelInFlight[slot] = "none"
-    /\ recvEpoch[slot] < MaxRecvEpoch
-    /\ sqAvail > 0
+    /\ ~RecvOutstanding(q, slot)
+    /\ ~CancelOutstanding(q, slot)
 
-CanSubmitCancel(slot) ==
-    /\ slotState[slot] = "open"
-    /\ UseBufferRing
-    /\ recvArmed[slot] # "none"
-    /\ cancelInFlight[slot] = "none"
-    /\ sqAvail > 0
+\* The listener's ArmReceive: stages a receive if it may, or remembers it if the
+\* submission queue is full.
+ArmReceive(slot, may) ==
+    IF may /\ recvEpoch[slot] < MaxRecvEpoch /\ sqAvail > 0
+        THEN /\ recvArmed' = [recvArmed EXCEPT ![slot] = "staged"]
+             /\ recvEpoch' = [recvEpoch EXCEPT ![slot] = @ + 1]
+             /\ recvFdRef' = [recvFdRef EXCEPT ![slot] = ConnFdRef(slot, slotFd, slotFile)]
+             /\ sqAvail' = sqAvail - 1
+             /\ recvRetrySet' = recvRetrySet
+             /\ recvCancelRetrySet' = ClearSameGenCancelRetry(slot)
+        ELSE /\ recvRetrySet' = IF may THEN recvRetrySet \cup {slot} ELSE recvRetrySet
+             /\ UNCHANGED << recvArmed, recvEpoch, recvFdRef, sqAvail, recvCancelRetrySet >>
 
-CanSubmitSend(slot) ==
-    /\ slotState[slot] = "open"
-    /\ sendInFlight[slot] = "none"
-    /\ ~sendWaitingRetry[slot]
-    /\ sendPending[slot] # << >>
-    /\ sqAvail > 0
+\* The listener's CancelReceive, if one is wanted and none is outstanding.
+CancelReceive(q, slot, wanted) ==
+    IF wanted /\ ~CancelOutstanding(q, slot)
+        THEN IF sqAvail > 0
+                 THEN /\ cancelInFlight' = [cancelInFlight EXCEPT ![slot] = "staged"]
+                      /\ cancelTargetEpoch' = [cancelTargetEpoch EXCEPT ![slot] = recvEpoch[slot]]
+                      /\ cancelFd' = [cancelFd EXCEPT ![slot] = ConnFdRef(slot, slotFd, slotFile)]
+                      /\ sqAvail' = sqAvail - 1
+                      /\ UNCHANGED << recvCancelRetrySet, cancelRetryOriginGen, cancelRetryOriginEpoch >>
+                 ELSE /\ recvCancelRetrySet' = recvCancelRetrySet \cup {slot}
+                      /\ cancelRetryOriginGen' = [cancelRetryOriginGen EXCEPT ![slot] = slotGen[slot]]
+                      /\ cancelRetryOriginEpoch' = [cancelRetryOriginEpoch EXCEPT ![slot] = recvEpoch[slot]]
+                      /\ UNCHANGED << cancelInFlight, cancelTargetEpoch, cancelFd, sqAvail >>
+        ELSE UNCHANGED << cancelInFlight, cancelTargetEpoch, cancelFd, sqAvail,
+                          recvCancelRetrySet, cancelRetryOriginGen, cancelRetryOriginEpoch >>
 
-CanFinalizeClosing(slot) ==
-    /\ slotState[slot] = "closing"
-    /\ sendLoopCompleted[slot]
-    /\ sendInFlight[slot] = "none"
-    /\ cancelInFlight[slot] = "none"
+\* EndReceive for the connections in S: no more data is delivered, what is queued
+\* is dropped, and the retry is forgotten. The cancel retry stays until the slot is
+\* released (OnConnectionReleased) or a retry pass drops it. That a paused flush
+\* has to settle first is in ConnectionLifecycle.tla.
+EndReceiveFor(S) ==
+    /\ slotState' = [s \in Slots |-> IF s \in S THEN "ended" ELSE slotState[s]]
+    /\ pendingRecv' = [s \in Slots |-> IF s \in S THEN << >> ELSE pendingRecv[s]]
+    /\ recvRetrySet' = recvRetrySet \ S
+    /\ recvRetryPassBlockedOnSq' = RetryPassBlockedAfterCleanup(recvRetrySet \ S, recvCancelRetrySet)
 
-NeedShutdownForClose(slot) ==
-    /\ CanFinalizeClosing(slot)
-    /\ recvArmed[slot] # "none"
+\* RecordShutdown and ApplyShutdown for the connections in S: the wire action, the
+\* send loop is woken from its wait, and receiving ends directly. The application's
+\* output writer is left alone. The listener's ApplyShutdown also cancels the armed
+\* receive (CancelReceive next to this); the send loop's own end does not.
+ApplyShutdownTo(S) ==
+    /\ EndReceiveFor(S)
+    /\ abortIssued' = [s \in Slots |-> s \in S \/ abortIssued[s]]
+    /\ socketShutdown' = [s \in Slots |-> s \in S \/ socketShutdown[s]]
+    /\ transportAborted' = [s \in Slots |-> s \in S \/ transportAborted[s]]
+    /\ sendWaitingRetry' = [s \in Slots |-> s \notin S /\ sendWaitingRetry[s]]
 
-CanReleaseClosing(slot) ==
-    /\ CanFinalizeClosing(slot)
-    /\ recvArmed[slot] = "none"
+LiveDeferredRef(slot, gen) ==
+    /\ slot \in Slots
+    /\ slotState[slot] # "free"
+    /\ slotGen[slot] = gen
+
+LiveSlots == { s \in Slots : slotState[s] # "free" }
 
 ShouldStayUnparked ==
     \/ schedulerQueue # {}
@@ -767,7 +831,7 @@ BaseInit ==
     /\ availableRecvTokens = RecvTokenUniverse
     /\ availableSendTokens = SendTokenUniverse
     /\ releasedConnFds = {}
-    /\ acceptChannelDrops = 0
+    /\ parkedAccepts = << >>
     /\ nextFileSlot = 2
     /\ freeFileSlots = << >>
     /\ fileSlotOwner =
@@ -859,7 +923,7 @@ PoolVars ==
        availableRecvTokens,
        availableSendTokens,
        releasedConnFds,
-       acceptChannelDrops >>
+       parkedAccepts >>
 
 FileVars ==
     << fileSlotOwner,
@@ -874,410 +938,199 @@ BugVars ==
        dispatchLastMatched,
        dispatchLastApplied >>
 
-RecvMatchedNoop ==
-    /\ UNCHANGED << ConnVars, RetryVars, QueueVars, acceptArmed,
-                    acceptArmedMultishot, eventfdReadArmed, sqAvail,
-                    signalPending, eventfdPending, useMultishotAccept,
-                    acceptRetryRequired, acceptRetryDue,
-                    acceptRetryTimerArmed, eventfdReadRetryRequired,
-                    loopPhase, stopping, ringFailed, unbindStarted,
-                    disposeStarted, unbindTimeoutElapsed,
-                    ringDisposed, PoolVars, FileVars >>
+\* HandleRecv for a completion of the slot's occupant. q is the completion queue
+\* without it.
 ProcessRecvMatched(cqe) ==
-    IF slotState[cqe.slot] = "closing"
-                                 THEN RecvMatchedNoop
-                      ELSE (IF cqe.outcome = "enobufs"
-                           THEN /\ recvRetrySet' = recvRetrySet \cup {cqe.slot}
-                                /\ recvRetryDue' = FALSE
-                                /\ recvRetryTimerArmed' = TRUE
-                                /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted,
-                                                slotFd, slotFile, outputCompleted,
-                                                sendLoopCompleted, recvEpoch, recvArmed,
-                                                recvFdRef, recvRearmPending, pendingRecv,
-                                                recvSeen, recvDelivered, sendInFlight,
-                                                sendOpToken, sendOpParts, sendOpFd,
-                                                sendWaitingRetry, sendApp, sendPending,
-                                                sendHeadRemaining, sendSent, sendPin,
-                                                sendReady, cancelInFlight,
-                                                cancelTargetEpoch, cancelFd,
-                                                appCloseIssued, abortIssued,
-                                                transportAborted, socketShutdown,
-                                                socketClosed, recvCancelRetrySet,
-                                                cancelRetryOriginGen,
-                                                cancelRetryOriginEpoch, sendRetrySet,
-                                                recvResubmitQueue, closeRequestQueue,
-                                                acceptChannel, schedulerQueue,
-                                                acceptArmed, acceptArmedMultishot,
-                                                eventfdReadArmed, sqAvail, signalPending,
-                                                eventfdPending, useMultishotAccept,
-                                                acceptRetryRequired, acceptRetryDue,
-                                                acceptRetryTimerArmed,
-                                                eventfdReadRetryRequired, loopPhase,
-                                                stopping, ringFailed, unbindStarted,
-                                                disposeStarted, unbindTimeoutElapsed,
-                                                ringDisposed, PoolVars, FileVars,
-                                                recvRetryPassActive, recvRetryPassBlockedOnSq>>
-                           ELSE IF cqe.outcome = "ecanceled"
-                                THEN /\ (IF UseBufferRing /\ slotState[cqe.slot] = "open" /\ ~recvRearmPending[cqe.slot] /\ cancelInFlight[cqe.slot] = "none" /\ recvArmed[cqe.slot] = "none" /\ recvEpoch[cqe.slot] < MaxRecvEpoch /\ sqAvail > 0
-                                          THEN /\ recvArmed' = [recvArmed EXCEPT ![cqe.slot] = "staged"]
-                                               /\ recvEpoch' = [recvEpoch EXCEPT ![cqe.slot] = @ + 1]
-                                               /\ recvFdRef' = [recvFdRef EXCEPT ![cqe.slot] = ConnFdRef(cqe.slot, slotFd, slotFile)]
-                                               /\ sqAvail' = sqAvail - 1
-                                               /\ recvRetrySet' = recvRetrySet
-                                               /\ recvCancelRetrySet' =
-                                                    IF FixCancelRetryGate /\ slotGen[cqe.slot] = cancelRetryOriginGen[cqe.slot]
-                                                        THEN recvCancelRetrySet \ {cqe.slot}
-                                                        ELSE recvCancelRetrySet
-                                          ELSE IF UseBufferRing /\ slotState[cqe.slot] = "open" /\ ~recvRearmPending[cqe.slot] /\ cancelInFlight[cqe.slot] = "none" /\ recvArmed[cqe.slot] = "none"
-                                               THEN /\ recvRetrySet' = recvRetrySet \cup {cqe.slot}
-                                                    /\ UNCHANGED << recvArmed, recvEpoch, recvFdRef, sqAvail >>
-                                                    /\ UNCHANGED recvCancelRetrySet
-                                               ELSE /\ UNCHANGED << recvArmed, recvEpoch, recvFdRef, sqAvail, recvRetrySet , recvRetryPassActive, recvRetryPassBlockedOnSq>>
-                                                    /\ UNCHANGED recvCancelRetrySet)
-                                     /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted,
-                                                     slotFd, slotFile, outputCompleted,
-                                                     sendLoopCompleted, recvRearmPending,
-                                                     pendingRecv, recvSeen, recvDelivered,
-                                                     sendInFlight, sendOpToken, sendOpParts,
-                                                     sendOpFd, sendWaitingRetry, sendApp,
-                                                     sendPending, sendHeadRemaining,
-                                                     sendSent, sendPin, sendReady,
-                                                     cancelInFlight, cancelTargetEpoch,
-                                                     cancelFd, appCloseIssued,
-                                                     abortIssued, transportAborted,
-                                                     socketShutdown, socketClosed,
-                                                     recvRetryDue, recvRetryTimerArmed,
-                                                     recvRetryPassActive,
-                                                     recvRetryPassBlockedOnSq,
-                                                     cancelRetryOriginGen,
-                                                     cancelRetryOriginEpoch, sendRetrySet,
-                                                     recvResubmitQueue, closeRequestQueue,
-                                                     acceptChannel, schedulerQueue,
-                                                     acceptArmed, acceptArmedMultishot,
-                                                     eventfdReadArmed, signalPending,
-                                                     eventfdPending, useMultishotAccept,
-                                                     acceptRetryRequired, acceptRetryDue,
-                                                     acceptRetryTimerArmed,
-                                                     eventfdReadRetryRequired, loopPhase,
-                                                     stopping, ringFailed, unbindStarted,
-                                                     disposeStarted, unbindTimeoutElapsed,
-                                                     ringDisposed, PoolVars, FileVars >>
-                                ELSE IF cqe.outcome = "terminal"
-                                     THEN /\ slotState' = [slotState EXCEPT ![cqe.slot] = "closing"]
-                                          /\ recvRetrySet' = recvRetrySet \ {cqe.slot}
-                                          /\ recvCancelRetrySet' = IF FixStaleCancelSetOnClose THEN recvCancelRetrySet \ {cqe.slot} ELSE recvCancelRetrySet
-                                          /\ recvRetryPassBlockedOnSq' =
-                                                RetryPassBlockedAfterCleanup(
-                                                    recvRetrySet \ {cqe.slot},
-                                                    IF FixStaleCancelSetOnClose
-                                                        THEN recvCancelRetrySet \ {cqe.slot}
-                                                        ELSE recvCancelRetrySet)
-                                          /\ UNCHANGED << freeSlots, slotGen, slotAccepted,
-                                                          slotFd, slotFile,
-                                                          outputCompleted,
-                                                          sendLoopCompleted, recvEpoch,
-                                                          recvArmed, recvFdRef,
-                                                          recvRearmPending, pendingRecv,
-                                                          recvSeen, recvDelivered,
-                                                          sendInFlight, sendOpToken,
-                                                          sendOpParts, sendOpFd,
-                                                          sendWaitingRetry, sendApp,
-                                                          sendPending,
-                                                          sendHeadRemaining, sendSent,
-                                                          sendPin, sendReady,
-                                                          cancelInFlight,
-                                                          cancelTargetEpoch, cancelFd,
-                                                          appCloseIssued, abortIssued,
-                                                          transportAborted,
-                                                          socketShutdown, socketClosed,
-                                                          recvRetryDue,
-                                                          recvRetryTimerArmed,
-                                                          recvRetryPassActive,
-                                                          cancelRetryOriginGen,
-                                                          cancelRetryOriginEpoch,
-                                                          sendRetrySet,
-                                                          recvResubmitQueue,
-                                                          closeRequestQueue,
-                                                          acceptChannel,
-                                                          schedulerQueue,
-                                                          acceptArmed,
-                                                          acceptArmedMultishot,
-                                                          eventfdReadArmed, sqAvail,
-                                                          signalPending, eventfdPending,
-                                                          useMultishotAccept,
-                                                          acceptRetryRequired,
-                                                          acceptRetryDue,
-                                                          acceptRetryTimerArmed,
-                                                          eventfdReadRetryRequired,
-                                                          loopPhase, stopping,
-                                                          ringFailed, unbindStarted,
-                                                          disposeStarted,
-                                                          unbindTimeoutElapsed,
-                                                          ringDisposed, PoolVars,
-                                                          FileVars >>
-                                ELSE \* sync / deferred / closed positive token
-                                     IF recvRearmPending[cqe.slot]
-                                         THEN IF PendingRecvBytes(pendingRecv[cqe.slot]) + 1 > PendingRecvCap
-                                                THEN /\ slotState' = [slotState EXCEPT ![cqe.slot] = "closing"]
-                                                     /\ outputCompleted' = [outputCompleted EXCEPT ![cqe.slot] = TRUE]
-                                                     /\ transportAborted' = [transportAborted EXCEPT ![cqe.slot] = TRUE]
-                                                     /\ socketShutdown' = [socketShutdown EXCEPT ![cqe.slot] = TRUE]
-                                                     /\ recvRetrySet' = recvRetrySet \ {cqe.slot}
-                                                     /\ recvCancelRetrySet' =
-                                                          IF FixStaleCancelSetOnClose
-                                                              THEN recvCancelRetrySet \ {cqe.slot}
-                                                              ELSE recvCancelRetrySet
-                                                     /\ recvRetryPassBlockedOnSq' =
-                                                           RetryPassBlockedAfterCleanup(
-                                                               recvRetrySet \ {cqe.slot},
-                                                               IF FixStaleCancelSetOnClose
-                                                                   THEN recvCancelRetrySet \ {cqe.slot}
-                                                                   ELSE recvCancelRetrySet)
-                                                     /\ UNCHANGED << freeSlots, slotGen, slotAccepted,
-                                                                     slotFd, slotFile,
-                                                                     sendLoopCompleted, recvEpoch,
-                                                                     recvArmed, recvFdRef,
-                                                                     recvRearmPending, pendingRecv,
-                                                                     recvSeen, recvDelivered,
-                                                                     sendInFlight, sendOpToken,
-                                                                     sendOpParts, sendOpFd,
-                                                                     sendWaitingRetry, sendApp,
-                                                                     sendPending, sendHeadRemaining,
-                                                                     sendSent, sendPin, sendReady,
-                                                                     cancelInFlight,
-                                                                     cancelTargetEpoch, cancelFd,
-                                                                     appCloseIssued, abortIssued,
-                                                                     socketClosed, recvRetryDue,
-                                                                     recvRetryTimerArmed,
-                                                                     recvRetryPassActive,
-                                                                     cancelRetryOriginGen,
-                                                                     cancelRetryOriginEpoch,
-                                                                     sendRetrySet,
-                                                                     recvResubmitQueue,
-                                                                     closeRequestQueue,
-                                                                     acceptChannel, schedulerQueue,
-                                                                     acceptArmed,
-                                                                     acceptArmedMultishot,
-                                                                     eventfdReadArmed, sqAvail,
-                                                                     signalPending, eventfdPending,
-                                                                     useMultishotAccept,
-                                                                     acceptRetryRequired,
-                                                                     acceptRetryDue,
-                                                                     acceptRetryTimerArmed,
-                                                                     eventfdReadRetryRequired,
-                                                                     loopPhase, stopping,
-                                                                     ringFailed, unbindStarted,
-                                                                     disposeStarted,
-                                                                     unbindTimeoutElapsed,
-                                                                     ringDisposed, PoolVars,
-                                                                     FileVars >>
-                                                ELSE /\ recvSeen' = [recvSeen EXCEPT ![cqe.slot] = Append(@, cqe.token)]
-                                                     /\ pendingRecv' = [pendingRecv EXCEPT ![cqe.slot] = Append(@, cqe.token)]
-                                                     /\ IF cqe.more /\ UseBufferRing /\ cancelInFlight[cqe.slot] = "none" /\ sqAvail > 0
-                                                           THEN /\ cancelInFlight' = [cancelInFlight EXCEPT ![cqe.slot] = "staged"]
-                                                                /\ cancelTargetEpoch' = [cancelTargetEpoch EXCEPT ![cqe.slot] = recvEpoch[cqe.slot]]
-                                                                /\ cancelFd' = [cancelFd EXCEPT ![cqe.slot] = ConnFdRef(cqe.slot, slotFd, slotFile)]
-                                                                /\ sqAvail' = sqAvail - 1
-                                                                /\ recvCancelRetrySet' = recvCancelRetrySet
-                                                                /\ UNCHANGED << cancelRetryOriginGen,
-                                                                                cancelRetryOriginEpoch,
-                                                                                recvRetryPassActive, recvRetryPassBlockedOnSq >>
-                                                           ELSE IF cqe.more /\ UseBufferRing /\ cancelInFlight[cqe.slot] = "none"
-                                                                THEN /\ recvCancelRetrySet' = recvCancelRetrySet \cup {cqe.slot}
-                                                                     /\ cancelRetryOriginGen' = [cancelRetryOriginGen EXCEPT ![cqe.slot] = slotGen[cqe.slot]]
-                                                                     /\ cancelRetryOriginEpoch' = [cancelRetryOriginEpoch EXCEPT ![cqe.slot] = recvEpoch[cqe.slot]]
-                                                                     /\ UNCHANGED << cancelInFlight,
-                                                                                     cancelTargetEpoch,
-                                                                                     cancelFd, sqAvail >>
-                                                                ELSE /\ UNCHANGED << cancelInFlight,
-                                                                                    cancelTargetEpoch,
-                                                                                    cancelFd, sqAvail,
-                                                                                    recvCancelRetrySet,
-                                                                                    cancelRetryOriginGen,
-                                                                                    cancelRetryOriginEpoch,
-                                                                                    recvRetryPassActive, recvRetryPassBlockedOnSq >>
-                                                     /\ UNCHANGED << freeSlots, slotState, slotGen,
-                                                                     slotAccepted, slotFd,
-                                                                     slotFile, outputCompleted,
-                                                                     sendLoopCompleted, recvEpoch,
-                                                                     recvArmed, recvFdRef,
-                                                                     recvRearmPending,
-                                                                     recvDelivered,
-                                                                     sendInFlight, sendOpToken,
-                                                                     sendOpParts, sendOpFd,
-                                                                     sendWaitingRetry, sendApp,
-                                                                     sendPending, sendHeadRemaining,
-                                                                     sendSent, sendPin, sendReady,
-                                                                     appCloseIssued, abortIssued,
-                                                                     transportAborted,
-                                                                     socketShutdown, socketClosed,
-                                                                     recvRetrySet, recvRetryDue,
-                                                                     recvRetryTimerArmed,
-                                                                     recvRetryPassActive,
-                                                                     recvRetryPassBlockedOnSq,
-                                                                     sendRetrySet,
-                                                                     recvResubmitQueue,
-                                                                     closeRequestQueue,
-                                                                     acceptChannel,
-                                                                     schedulerQueue,
-                                                                     acceptArmed,
-                                                                     acceptArmedMultishot,
-                                                                     eventfdReadArmed,
-                                                                     signalPending,
-                                                                     eventfdPending,
-                                                                     useMultishotAccept,
-                                                                     acceptRetryRequired,
-                                                                     acceptRetryDue,
-                                                                     acceptRetryTimerArmed,
-                                                                     eventfdReadRetryRequired,
-                                                                     loopPhase, stopping,
-                                                                     ringFailed,
-                                                                     unbindStarted,
-                                                                     disposeStarted,
-                                                                     unbindTimeoutElapsed,
-                                                                     ringDisposed, PoolVars,
-                                                                     FileVars >>
-                                         ELSE /\ recvSeen' = [recvSeen EXCEPT ![cqe.slot] = Append(@, cqe.token)]
-                                              /\ recvDelivered' = [recvDelivered EXCEPT ![cqe.slot] = Append(@, cqe.token)]
-                                              /\ IF cqe.outcome = "closed"
-                                                    THEN /\ slotState' = [slotState EXCEPT ![cqe.slot] = "closing"]
-                                                         /\ recvRetrySet' = recvRetrySet \ {cqe.slot}
-                                                         /\ recvCancelRetrySet' =
-                                                              IF FixStaleCancelSetOnClose
-                                                                  THEN recvCancelRetrySet \ {cqe.slot}
-                                                                  ELSE recvCancelRetrySet
-                                                         /\ recvRetryPassBlockedOnSq' =
-                                                               RetryPassBlockedAfterCleanup(
-                                                                   recvRetrySet \ {cqe.slot},
-                                                                   IF FixStaleCancelSetOnClose
-                                                                       THEN recvCancelRetrySet \ {cqe.slot}
-                                                                       ELSE recvCancelRetrySet)
-                                                         /\ UNCHANGED << outputCompleted,
-                                                                         transportAborted,
-                                                                         socketShutdown,
-                                                                         recvArmed, recvEpoch,
-                                                                         recvFdRef,
-                                                                         recvRearmPending,
-                                                                         pendingRecv,
-                                                                         cancelInFlight,
-                                                                         cancelTargetEpoch,
-                                                                         cancelFd, sqAvail,
-                                                                         cancelRetryOriginGen,
-                                                                         cancelRetryOriginEpoch,
-                                                                         recvRetryPassActive >>
-                                                    ELSE IF cqe.outcome = "deferred"
-                                                         THEN /\ recvRearmPending' = [recvRearmPending EXCEPT ![cqe.slot] = TRUE]
-                                                              /\ UNCHANGED << slotState,
-                                                                              outputCompleted,
-                                                                              transportAborted,
-                                                                              socketShutdown,
-                                                                              recvArmed,
-                                                                              recvEpoch,
-                                                                              recvFdRef,
-                                                                              recvRetrySet,
-                                                                              recvRetryPassActive, recvRetryPassBlockedOnSq >>
-                                                              /\ IF cqe.more /\ UseBufferRing /\ cancelInFlight[cqe.slot] = "none" /\ sqAvail > 0
-                                                                    THEN /\ cancelInFlight' = [cancelInFlight EXCEPT ![cqe.slot] = "staged"]
-                                                                         /\ cancelTargetEpoch' = [cancelTargetEpoch EXCEPT ![cqe.slot] = recvEpoch[cqe.slot]]
-                                                                         /\ cancelFd' = [cancelFd EXCEPT ![cqe.slot] = ConnFdRef(cqe.slot, slotFd, slotFile)]
-                                                                         /\ sqAvail' = sqAvail - 1
-                                                                         /\ recvCancelRetrySet' = recvCancelRetrySet
-                                                                         /\ UNCHANGED << cancelRetryOriginGen,
-                                                                                         cancelRetryOriginEpoch,
-                                                                                         recvRetryPassActive, recvRetryPassBlockedOnSq >>
-                                                                    ELSE IF cqe.more /\ UseBufferRing /\ cancelInFlight[cqe.slot] = "none"
-                                                                         THEN /\ recvCancelRetrySet' = recvCancelRetrySet \cup {cqe.slot}
-                                                                              /\ cancelRetryOriginGen' = [cancelRetryOriginGen EXCEPT ![cqe.slot] = slotGen[cqe.slot]]
-                                                                              /\ cancelRetryOriginEpoch' = [cancelRetryOriginEpoch EXCEPT ![cqe.slot] = recvEpoch[cqe.slot]]
-                                                                              /\ UNCHANGED << cancelInFlight,
-                                                                                              cancelTargetEpoch,
-                                                                                              cancelFd, sqAvail >>
-                                                                         ELSE /\ UNCHANGED << cancelInFlight,
-                                                                                             cancelTargetEpoch,
-                                                                                             cancelFd, sqAvail,
-                                                                                             recvCancelRetrySet,
-                                                                                             cancelRetryOriginGen,
-                                                                                             cancelRetryOriginEpoch,
-                                                                                             recvRetryPassActive, recvRetryPassBlockedOnSq >>
-                                                         ELSE /\ UNCHANGED << slotState,
-                                                                             outputCompleted,
-                                                                             transportAborted,
-                                                                             socketShutdown,
-                                                                             recvRearmPending,
-                                                                             cancelInFlight,
-                                                                             cancelTargetEpoch,
-                                                                             cancelFd,
-                                                                             cancelRetryOriginGen,
-                                                                             cancelRetryOriginEpoch,
-                                                                             recvRetryPassActive, recvRetryPassBlockedOnSq >>
-                                                              /\ IF ~cqe.more /\ slotState[cqe.slot] = "open" /\ recvArmed[cqe.slot] = "none" /\ cancelInFlight[cqe.slot] = "none" /\ recvEpoch[cqe.slot] < MaxRecvEpoch /\ sqAvail > 0
-                                                                    THEN /\ recvArmed' = [recvArmed EXCEPT ![cqe.slot] = "staged"]
-                                                                         /\ recvEpoch' = [recvEpoch EXCEPT ![cqe.slot] = @ + 1]
-                                                                         /\ recvFdRef' = [recvFdRef EXCEPT ![cqe.slot] = ConnFdRef(cqe.slot, slotFd, slotFile)]
-                                                                         /\ sqAvail' = sqAvail - 1
-                                                                         /\ recvRetrySet' = recvRetrySet
-                                                                         /\ recvCancelRetrySet' =
-                                                                              IF FixCancelRetryGate /\ slotGen[cqe.slot] = cancelRetryOriginGen[cqe.slot]
-                                                                                  THEN recvCancelRetrySet \ {cqe.slot}
-                                                                                  ELSE recvCancelRetrySet
-                                                                    ELSE IF ~cqe.more /\ slotState[cqe.slot] = "open" /\ recvArmed[cqe.slot] = "none" /\ cancelInFlight[cqe.slot] = "none"
-                                                                         THEN /\ recvRetrySet' = recvRetrySet \cup {cqe.slot}
-                                                                              /\ UNCHANGED << recvArmed,
-                                                                                              recvEpoch,
-                                                                                              recvFdRef,
-                                                                                              sqAvail >>
-                                                                              /\ UNCHANGED recvCancelRetrySet
-                                                                         ELSE /\ UNCHANGED << recvArmed,
-                                                                                             recvEpoch,
-                                                                                             recvFdRef,
-                                                                                             sqAvail,
-                                                                                             recvRetrySet,
-                                                                                             recvRetryPassActive, recvRetryPassBlockedOnSq >>
-                                                                              /\ UNCHANGED recvCancelRetrySet
-                                              /\ UNCHANGED << freeSlots, slotGen, slotAccepted,
-                                                              slotFd, slotFile,
-                                                              sendLoopCompleted,
-                                                              pendingRecv,
-                                                              sendInFlight,
-                                                              sendOpToken,
-                                                              sendOpParts, sendOpFd,
-                                                              sendWaitingRetry,
-                                                              sendApp, sendPending,
-                                                              sendHeadRemaining,
-                                                              sendSent, sendPin,
-                                                              sendReady,
-                                                              appCloseIssued,
-                                                              abortIssued,
-                                                              socketClosed,
-                                                              recvRetryDue,
-                                                              recvRetryTimerArmed,
-                                                              recvRetryPassActive,
-                                                              recvRetryPassBlockedOnSq,
-                                                              sendRetrySet,
-                                                              recvResubmitQueue,
-                                                              closeRequestQueue,
-                                                              acceptChannel,
-                                                              schedulerQueue,
-                                                              acceptArmed,
-                                                              acceptArmedMultishot,
-                                                              eventfdReadArmed,
-                                                              signalPending,
-                                                              eventfdPending,
-                                                              useMultishotAccept,
-                                                              acceptRetryRequired,
-                                                              acceptRetryDue,
-                                                              acceptRetryTimerArmed,
-                                                              eventfdReadRetryRequired,
-                                                              loopPhase,
-                                                              stopping, ringFailed,
-                                                              unbindStarted,
-                                                              disposeStarted,
-                                                              unbindTimeoutElapsed,
-                                                              ringDisposed, PoolVars,
-                                                              FileVars >>
-    )
-
-
+    LET s == cqe.slot
+        q == TailOrEmpty(cqQueue)
+    IN
+    \* Receiving has ended: only the buffer is recycled (BufferRing.tla). A receive
+    \* that is still armed is cancelled, again if need be.
+    IF slotState[s] = "ended"
+        THEN /\ CancelReceive(q, s, cqe.more)
+             /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd,
+                             slotFile, outputCompleted, sendLoopCompleted,
+                             recvEpoch, recvArmed, recvFdRef, recvRearmPending,
+                             pendingRecv, recvSeen, recvDelivered, sendInFlight,
+                             sendOpToken, sendOpParts, sendOpFd, sendWaitingRetry,
+                             sendApp, sendPending, sendHeadRemaining, sendSent,
+                             sendPin, sendReady, appCloseIssued, abortIssued,
+                             transportAborted, socketShutdown, socketClosed,
+                             recvRetrySet, recvRetryDue, recvRetryTimerArmed,
+                             recvRetryPassActive, recvRetryPassBlockedOnSq,
+                             sendRetrySet, QueueVars, acceptArmed,
+                             acceptArmedMultishot, eventfdReadArmed, signalPending,
+                             eventfdPending, useMultishotAccept,
+                             acceptRetryRequired, acceptRetryDue,
+                             acceptRetryTimerArmed, eventfdReadRetryRequired,
+                             loopPhase, stopping, ringFailed, unbindStarted,
+                             disposeStarted, unbindTimeoutElapsed, ringDisposed,
+                             PoolVars, FileVars >>
+    ELSE IF cqe.outcome = "enobufs"
+        THEN /\ recvRetrySet' = recvRetrySet \cup {s}
+             /\ recvRetryDue' = FALSE
+             /\ recvRetryTimerArmed' = TRUE
+             /\ UNCHANGED << ConnVars, recvRetryPassActive,
+                             recvRetryPassBlockedOnSq, recvCancelRetrySet,
+                             cancelRetryOriginGen, cancelRetryOriginEpoch,
+                             sendRetrySet, QueueVars, acceptArmed,
+                             acceptArmedMultishot, eventfdReadArmed, sqAvail,
+                             signalPending, eventfdPending, useMultishotAccept,
+                             acceptRetryRequired, acceptRetryDue,
+                             acceptRetryTimerArmed, eventfdReadRetryRequired,
+                             loopPhase, stopping, ringFailed, unbindStarted,
+                             disposeStarted, unbindTimeoutElapsed, ringDisposed,
+                             PoolVars, FileVars >>
+    ELSE IF cqe.outcome = "ecanceled"
+        THEN /\ ArmReceive(s, ReceiveIdle(q, s) /\ ~recvRearmPending[s])
+             /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd,
+                             slotFile, outputCompleted, sendLoopCompleted,
+                             recvRearmPending, pendingRecv, recvSeen, recvDelivered,
+                             sendInFlight, sendOpToken, sendOpParts, sendOpFd,
+                             sendWaitingRetry, sendApp, sendPending,
+                             sendHeadRemaining, sendSent, sendPin, sendReady,
+                             cancelInFlight, cancelTargetEpoch, cancelFd,
+                             appCloseIssued, abortIssued, transportAborted,
+                             socketShutdown, socketClosed, recvRetryDue,
+                             recvRetryTimerArmed, recvRetryPassActive,
+                             recvRetryPassBlockedOnSq, cancelRetryOriginGen,
+                             cancelRetryOriginEpoch, sendRetrySet, QueueVars,
+                             acceptArmed, acceptArmedMultishot, eventfdReadArmed,
+                             signalPending, eventfdPending, useMultishotAccept,
+                             acceptRetryRequired, acceptRetryDue,
+                             acceptRetryTimerArmed, eventfdReadRetryRequired,
+                             loopPhase, stopping, ringFailed, unbindStarted,
+                             disposeStarted, unbindTimeoutElapsed, ringDisposed,
+                             PoolVars, FileVars >>
+    \* FIN or an error: receiving ends, sending goes on.
+    ELSE IF cqe.outcome = "terminal"
+        THEN /\ EndReceiveFor({s})
+             /\ UNCHANGED << freeSlots, slotGen, slotAccepted, slotFd, slotFile,
+                             outputCompleted, sendLoopCompleted, recvEpoch,
+                             recvArmed, recvFdRef, recvRearmPending, recvSeen,
+                             recvDelivered, sendInFlight, sendOpToken, sendOpParts,
+                             sendOpFd, sendWaitingRetry, sendApp, sendPending,
+                             sendHeadRemaining, sendSent, sendPin, sendReady,
+                             cancelInFlight, cancelTargetEpoch, cancelFd,
+                             appCloseIssued, abortIssued, transportAborted,
+                             socketShutdown, socketClosed, recvRetryDue,
+                             recvRetryTimerArmed, recvRetryPassActive,
+                             recvCancelRetrySet, cancelRetryOriginGen,
+                             cancelRetryOriginEpoch, sendRetrySet, QueueVars,
+                             acceptArmed, acceptArmedMultishot, eventfdReadArmed,
+                             sqAvail, signalPending, eventfdPending,
+                             useMultishotAccept, acceptRetryRequired,
+                             acceptRetryDue, acceptRetryTimerArmed,
+                             eventfdReadRetryRequired, loopPhase, stopping,
+                             ringFailed, unbindStarted, disposeStarted,
+                             unbindTimeoutElapsed, ringDisposed, PoolVars,
+                             FileVars >>
+    \* Data ("sync", "deferred" or "closed" is the outcome of its flush) behind a
+    \* paused flush: too much of it aborts the connection.
+    ELSE IF recvRearmPending[s] /\ PendingRecvBytes(pendingRecv[s]) + 1 > PendingRecvCap
+        THEN /\ ApplyShutdownTo({s})
+             /\ CancelReceive(q, s, cqe.more)
+             /\ UNCHANGED << freeSlots, slotGen, slotAccepted, slotFd, slotFile,
+                             outputCompleted, sendLoopCompleted, recvEpoch,
+                             recvArmed, recvFdRef, recvRearmPending, recvSeen,
+                             recvDelivered, sendInFlight, sendOpToken, sendOpParts,
+                             sendOpFd, sendApp, sendPending, sendHeadRemaining,
+                             sendSent, sendPin, sendReady, appCloseIssued,
+                             socketClosed, recvRetryDue, recvRetryTimerArmed,
+                             recvRetryPassActive, sendRetrySet, QueueVars,
+                             acceptArmed, acceptArmedMultishot, eventfdReadArmed,
+                             signalPending, eventfdPending, useMultishotAccept,
+                             acceptRetryRequired, acceptRetryDue,
+                             acceptRetryTimerArmed, eventfdReadRetryRequired,
+                             loopPhase, stopping, ringFailed, unbindStarted,
+                             disposeStarted, unbindTimeoutElapsed, ringDisposed,
+                             PoolVars, FileVars >>
+    ELSE IF recvRearmPending[s]
+        THEN /\ recvSeen' = [recvSeen EXCEPT ![s] = Append(@, cqe.token)]
+             /\ pendingRecv' = [pendingRecv EXCEPT ![s] = Append(@, cqe.token)]
+             /\ CancelReceive(q, s, cqe.more)
+             /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd,
+                             slotFile, outputCompleted, sendLoopCompleted,
+                             recvEpoch, recvArmed, recvFdRef, recvRearmPending,
+                             recvDelivered, sendInFlight, sendOpToken, sendOpParts,
+                             sendOpFd, sendWaitingRetry, sendApp, sendPending,
+                             sendHeadRemaining, sendSent, sendPin, sendReady,
+                             appCloseIssued, abortIssued, transportAborted,
+                             socketShutdown, socketClosed, recvRetrySet,
+                             recvRetryDue, recvRetryTimerArmed, recvRetryPassActive,
+                             recvRetryPassBlockedOnSq, sendRetrySet, QueueVars,
+                             acceptArmed, acceptArmedMultishot, eventfdReadArmed,
+                             signalPending, eventfdPending, useMultishotAccept,
+                             acceptRetryRequired, acceptRetryDue,
+                             acceptRetryTimerArmed, eventfdReadRetryRequired,
+                             loopPhase, stopping, ringFailed, unbindStarted,
+                             disposeStarted, unbindTimeoutElapsed, ringDisposed,
+                             PoolVars, FileVars >>
+    \* The flush reported that the application completed its input reader.
+    ELSE IF cqe.outcome = "closed"
+        THEN /\ recvSeen' = [recvSeen EXCEPT ![s] = Append(@, cqe.token)]
+             /\ recvDelivered' = [recvDelivered EXCEPT ![s] = Append(@, cqe.token)]
+             /\ EndReceiveFor({s})
+             /\ CancelReceive(q, s, cqe.more)
+             /\ UNCHANGED << freeSlots, slotGen, slotAccepted, slotFd, slotFile,
+                             outputCompleted, sendLoopCompleted, recvEpoch,
+                             recvArmed, recvFdRef, recvRearmPending, sendInFlight,
+                             sendOpToken, sendOpParts, sendOpFd, sendWaitingRetry,
+                             sendApp, sendPending, sendHeadRemaining, sendSent,
+                             sendPin, sendReady, appCloseIssued, abortIssued,
+                             transportAborted, socketShutdown, socketClosed,
+                             recvRetryDue, recvRetryTimerArmed, recvRetryPassActive,
+                             sendRetrySet, QueueVars, acceptArmed,
+                             acceptArmedMultishot, eventfdReadArmed, signalPending,
+                             eventfdPending, useMultishotAccept,
+                             acceptRetryRequired, acceptRetryDue,
+                             acceptRetryTimerArmed, eventfdReadRetryRequired,
+                             loopPhase, stopping, ringFailed, unbindStarted,
+                             disposeStarted, unbindTimeoutElapsed, ringDisposed,
+                             PoolVars, FileVars >>
+    ELSE IF cqe.outcome = "deferred"
+        THEN /\ recvSeen' = [recvSeen EXCEPT ![s] = Append(@, cqe.token)]
+             /\ recvDelivered' = [recvDelivered EXCEPT ![s] = Append(@, cqe.token)]
+             /\ recvRearmPending' = [recvRearmPending EXCEPT ![s] = TRUE]
+             /\ CancelReceive(q, s, cqe.more)
+             /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd,
+                             slotFile, outputCompleted, sendLoopCompleted,
+                             recvEpoch, recvArmed, recvFdRef, pendingRecv,
+                             sendInFlight, sendOpToken, sendOpParts, sendOpFd,
+                             sendWaitingRetry, sendApp, sendPending,
+                             sendHeadRemaining, sendSent, sendPin, sendReady,
+                             appCloseIssued, abortIssued, transportAborted,
+                             socketShutdown, socketClosed, recvRetrySet,
+                             recvRetryDue, recvRetryTimerArmed, recvRetryPassActive,
+                             recvRetryPassBlockedOnSq, sendRetrySet, QueueVars,
+                             acceptArmed, acceptArmedMultishot, eventfdReadArmed,
+                             signalPending, eventfdPending, useMultishotAccept,
+                             acceptRetryRequired, acceptRetryDue,
+                             acceptRetryTimerArmed, eventfdReadRetryRequired,
+                             loopPhase, stopping, ringFailed, unbindStarted,
+                             disposeStarted, unbindTimeoutElapsed, ringDisposed,
+                             PoolVars, FileVars >>
+        ELSE /\ recvSeen' = [recvSeen EXCEPT ![s] = Append(@, cqe.token)]
+             /\ recvDelivered' = [recvDelivered EXCEPT ![s] = Append(@, cqe.token)]
+             /\ ArmReceive(s, ReceiveIdle(q, s))
+             /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd,
+                             slotFile, outputCompleted, sendLoopCompleted,
+                             recvRearmPending, pendingRecv, sendInFlight,
+                             sendOpToken, sendOpParts, sendOpFd, sendWaitingRetry,
+                             sendApp, sendPending, sendHeadRemaining, sendSent,
+                             sendPin, sendReady, cancelInFlight, cancelTargetEpoch,
+                             cancelFd, appCloseIssued, abortIssued,
+                             transportAborted, socketShutdown, socketClosed,
+                             recvRetryDue, recvRetryTimerArmed, recvRetryPassActive,
+                             recvRetryPassBlockedOnSq, cancelRetryOriginGen,
+                             cancelRetryOriginEpoch, sendRetrySet, QueueVars,
+                             acceptArmed, acceptArmedMultishot, eventfdReadArmed,
+                             signalPending, eventfdPending, useMultishotAccept,
+                             acceptRetryRequired, acceptRetryDue,
+                             acceptRetryTimerArmed, eventfdReadRetryRequired,
+                             loopPhase, stopping, ringFailed, unbindStarted,
+                             disposeStarted, unbindTimeoutElapsed, ringDisposed,
+                             PoolVars, FileVars >>
 
 \* --- Environment actions -------------------------------------------------
 
@@ -1309,7 +1162,7 @@ KernelCompleteAcceptFd ==
                     eventfdReadRetryRequired, loopPhase, stopping, ringFailed,
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
                     ringDisposed, availableRecvTokens, availableSendTokens,
-                    releasedConnFds, acceptChannelDrops, FileVars, BugVars >>
+                    releasedConnFds, parkedAccepts, FileVars, BugVars >>
 
 KernelCompleteAcceptUnsupported ==
     /\ AcceptRetryScenario
@@ -1390,7 +1243,7 @@ KernelCompleteRecvData ==
                     eventfdReadRetryRequired, loopPhase, stopping, ringFailed,
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
                     ringDisposed, availableConnFds, availableSendTokens,
-                    releasedConnFds, acceptChannelDrops, FileVars, BugVars >>
+                    releasedConnFds, parkedAccepts, FileVars, BugVars >>
 
 KernelCompleteRecvEnobufs ==
     /\ ScenarioRecvFocused
@@ -1415,12 +1268,13 @@ KernelCompleteRecvEnobufs ==
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
                     ringDisposed, PoolVars, FileVars, BugVars >>
 
-KernelCompleteRecvTerminal ==
-    /\ (ScenarioRecvFocused \/ ScenarioLifecycleFocused \/ ScenarioStructuralSafety \/ ScenarioStaleClose \/ ScenarioCloseRelease)
-    /\ \E s \in Slots : recvArmed[s] = "armed" /\ (ScenarioRecvFocused \/ slotState[s] = "closing")
+\* byPeer: a FIN or an error from the network, which nothing makes happen. Else the
+\* completion the wire action of a shutdown produces. That a receive submitted after
+\* it may need the cancel is in ConnectionLifecycle.tla.
+RecvTerminal(byPeer) ==
     /\ \E s \in Slots :
         /\ recvArmed[s] = "armed"
-        /\ (ScenarioRecvFocused \/ slotState[s] = "closing")
+        /\ byPeer \/ socketShutdown[s]
         /\ recvArmed' = [recvArmed EXCEPT ![s] = "none"]
         /\ cqQueue' = Append(cqQueue, Cqe("recv", s, slotGen[s], recvEpoch[s], "terminal", FALSE, NoToken, 0))
     /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd, slotFile,
@@ -1438,8 +1292,13 @@ KernelCompleteRecvTerminal ==
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
                     ringDisposed, PoolVars, FileVars, BugVars >>
 
+KernelCompleteRecvTerminal == RecvTerminal(FALSE)
+
+PeerEndsReceive ==
+    /\ (ScenarioRecvFocused \/ ScenarioLifecycleFocused)
+    /\ RecvTerminal(TRUE)
+
 KernelCompleteRecvCanceled ==
-    /\ (ScenarioRecvFocused \/ ScenarioCancelRetry \/ ScenarioReceiveLiveness)
     /\ \E s \in Slots : recvArmed[s] = "armed" /\ cancelInFlight[s] = "armed" /\ cancelTargetEpoch[s] = recvEpoch[s]
     /\ \E s \in Slots :
         /\ recvArmed[s] = "armed"
@@ -1487,7 +1346,6 @@ KernelCompleteSend ==
                     ringDisposed, PoolVars, FileVars, BugVars >>
 
 KernelCompleteCancelControl ==
-    /\ (ScenarioRecvFocused \/ ScenarioCancelRetry \/ ScenarioReceiveLiveness \/ ScenarioStaleClose)
     /\ \E s \in Slots : cancelInFlight[s] = "armed"
     /\ \E s \in Slots :
         /\ cancelInFlight[s] = "armed"
@@ -1508,14 +1366,19 @@ KernelCompleteCancelControl ==
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
                     ringDisposed, PoolVars, FileVars, BugVars >>
 
+\* A paused flush completes once.
+FlushIsPending(s) ==
+    /\ recvRearmPending[s]
+    /\ slotState[s] = "open"
+    /\ ~\E i \in 1..Len(recvResubmitQueue) :
+            recvResubmitQueue[i].slot = s /\ recvResubmitQueue[i].gen = slotGen[s]
+
 AppDrainFlushSuccess ==
     /\ (ScenarioRecvFocused \/ ScenarioCancelRetry \/ ScenarioReceiveLiveness)
-    /\ \E s \in Slots : recvRearmPending[s] /\ slotState[s] = "open"
     /\ \E s \in Slots :
-        /\ recvRearmPending[s]
-        /\ slotState[s] = "open"
+        /\ FlushIsPending(s)
         /\ IF ScenarioCancelRetry \/ ScenarioReceiveLiveness THEN recvArmed[s] = "none" ELSE TRUE
-        /\ recvResubmitQueue' = Append(recvResubmitQueue, ConnRef(s, slotGen[s]))
+        /\ recvResubmitQueue' = Append(recvResubmitQueue, ResubmitReq(s, slotGen[s], FALSE))
         /\ eventfdPending' = IF ScenarioCancelRetry \/ ScenarioReceiveLiveness THEN eventfdPending ELSE TRUE
     /\ UNCHANGED << ConnVars, RetryVars, closeRequestQueue, acceptChannel,
                     schedulerQueue, acceptArmed, acceptArmedMultishot,
@@ -1526,15 +1389,14 @@ AppDrainFlushSuccess ==
                     unbindTimeoutElapsed, ringDisposed, PoolVars, FileVars,
                     BugVars >>
 
+\* The application completes its input reader, which the paused flush reports.
 AppDrainFlushClose ==
     /\ (ScenarioRecvFocused \/ ScenarioStructuralSafety \/ ScenarioStaleClose \/ ScenarioCloseRelease)
-    /\ \E s \in Slots : recvRearmPending[s] /\ slotState[s] = "open"
     /\ \E s \in Slots :
-        /\ recvRearmPending[s]
-        /\ slotState[s] = "open"
-        /\ closeRequestQueue' = Append(closeRequestQueue, CloseReq(s, slotGen[s], "app"))
+        /\ FlushIsPending(s)
+        /\ recvResubmitQueue' = Append(recvResubmitQueue, ResubmitReq(s, slotGen[s], TRUE))
         /\ eventfdPending' = IF ScenarioStructuralSafety \/ ScenarioStaleClose THEN eventfdPending ELSE TRUE
-    /\ UNCHANGED << ConnVars, RetryVars, recvResubmitQueue, acceptChannel,
+    /\ UNCHANGED << ConnVars, RetryVars, closeRequestQueue, acceptChannel,
                     schedulerQueue, acceptArmed, acceptArmedMultishot,
                     eventfdReadArmed, cqQueue, sqAvail, signalPending,
                     useMultishotAccept, acceptRetryRequired, acceptRetryDue,
@@ -1543,6 +1405,7 @@ AppDrainFlushClose ==
                     unbindTimeoutElapsed, ringDisposed, PoolVars, FileVars,
                     BugVars >>
 
+\* AcceptAsync. Room in the channel wakes the loop if it has parked connections.
 AppAcceptConnection ==
     /\ AcceptAppScenario
     /\ IF acceptChannel = << >>
@@ -1550,33 +1413,34 @@ AppAcceptConnection ==
           ELSE LET ref == Head(acceptChannel) IN
                /\ acceptChannel' = TailOrEmpty(acceptChannel)
                /\ slotAccepted' =
-                    IF ref.slot \in Slots /\ slotState[ref.slot] = "open" /\ slotGen[ref.slot] = ref.gen
+                    IF LiveDeferredRef(ref.slot, ref.gen)
                         THEN [slotAccepted EXCEPT ![ref.slot] = TRUE]
                         ELSE slotAccepted
+               /\ eventfdPending' = (eventfdPending \/ parkedAccepts # << >>)
     /\ UNCHANGED << freeSlots, slotState, slotGen, slotFd, slotFile,
                     outputCompleted, sendLoopCompleted, recvEpoch, recvArmed,
                     recvFdRef, recvRearmPending, pendingRecv, recvSeen,
-                    recvDelivered, sendInFlight, sendOpToken, sendOpParts,
-                    sendOpFd, sendWaitingRetry, sendApp, sendPending,
-                    sendHeadRemaining, sendSent, sendPin, sendReady,
-                    cancelInFlight, cancelTargetEpoch, cancelFd,
-                    appCloseIssued, abortIssued, transportAborted,
+                    recvDelivered, sendInFlight, sendOpToken, sendOpParts, sendOpFd,
+                    sendWaitingRetry, sendApp, sendPending, sendHeadRemaining,
+                    sendSent, sendPin, sendReady, cancelInFlight, cancelTargetEpoch,
+                    cancelFd, appCloseIssued, abortIssued, transportAborted,
                     socketShutdown, socketClosed, RetryVars, recvResubmitQueue,
                     closeRequestQueue, schedulerQueue, acceptArmed,
                     acceptArmedMultishot, eventfdReadArmed, cqQueue, sqAvail,
-                    signalPending, eventfdPending, useMultishotAccept,
-                    acceptRetryRequired, acceptRetryDue, acceptRetryTimerArmed,
-                    eventfdReadRetryRequired, loopPhase, stopping, ringFailed,
-                    unbindStarted, disposeStarted, unbindTimeoutElapsed,
-                    ringDisposed, PoolVars, FileVars, BugVars >>
+                    signalPending, useMultishotAccept, acceptRetryRequired,
+                    acceptRetryDue, acceptRetryTimerArmed, eventfdReadRetryRequired,
+                    loopPhase, stopping, ringFailed, unbindStarted, disposeStarted,
+                    unbindTimeoutElapsed, ringDisposed, PoolVars, FileVars,
+                    BugVars >>
 
 AppProduceSend ==
     /\ SendBranchesEnabled
     /\ availableSendTokens # {}
     /\ \E s \in Slots, tok \in availableSendTokens :
-        /\ slotState[s] = "open"
+        /\ slotState[s] # "free"
         /\ slotAccepted[s]
         /\ ~outputCompleted[s]
+        /\ ~transportAborted[s] \* later output is dropped
         /\ sendApp' = [sendApp EXCEPT ![s] = Append(@, tok)]
         /\ sendPending' = [sendPending EXCEPT ![s] = Append(@, tok)]
         /\ sendHeadRemaining' = IF sendPending[s] = << >>
@@ -1600,60 +1464,66 @@ AppProduceSend ==
                     acceptRetryTimerArmed, eventfdReadRetryRequired, loopPhase,
                     stopping, ringFailed, unbindStarted, disposeStarted,
                     unbindTimeoutElapsed, ringDisposed, availableConnFds,
-                    availableRecvTokens, releasedConnFds, acceptChannelDrops,
+                    availableRecvTokens, releasedConnFds, parkedAccepts,
                     FileVars, BugVars >>
 
+\* DisposeAsync completes the application's two pipe ends on its caller. The output
+\* end schedules the send loop, the input end settles a paused flush.
 AppRequestDispose ==
     /\ LifecycleAppScenario
-    /\ \E s \in Slots : slotState[s] = "open" /\ ~appCloseIssued[s]
     /\ \E s \in Slots :
-        /\ slotState[s] = "open"
+        /\ slotState[s] # "free"
+        /\ slotAccepted[s]
         /\ ~appCloseIssued[s]
         /\ IF ScenarioCloseRelease THEN recvArmed[s] = "armed" ELSE TRUE
         /\ appCloseIssued' = [appCloseIssued EXCEPT ![s] = TRUE]
-        /\ closeRequestQueue' = Append(closeRequestQueue, CloseReq(s, slotGen[s], "app"))
+        /\ outputCompleted' = [outputCompleted EXCEPT ![s] = TRUE]
+        /\ recvResubmitQueue' =
+            IF FlushIsPending(s) THEN Append(recvResubmitQueue, ResubmitReq(s, slotGen[s], TRUE)) ELSE recvResubmitQueue
+        /\ schedulerQueue' = schedulerQueue \cup {s}
+        /\ signalPending' = TRUE
         /\ eventfdPending' = TRUE
     /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd, slotFile,
-                    outputCompleted, sendLoopCompleted, recvEpoch, recvArmed,
-                    recvFdRef, recvRearmPending, pendingRecv, recvSeen,
-                    recvDelivered, sendInFlight, sendOpToken, sendOpParts,
-                    sendOpFd, sendWaitingRetry, sendApp, sendPending,
-                    sendHeadRemaining, sendSent, sendPin, sendReady,
-                    cancelInFlight, cancelTargetEpoch, cancelFd, abortIssued,
-                    transportAborted, socketShutdown, socketClosed, RetryVars,
-                    recvResubmitQueue, acceptChannel, schedulerQueue,
-                    acceptArmed, acceptArmedMultishot, eventfdReadArmed,
-                    cqQueue, sqAvail, signalPending, useMultishotAccept,
-                    acceptRetryRequired, acceptRetryDue, acceptRetryTimerArmed,
-                    eventfdReadRetryRequired, loopPhase, stopping, ringFailed,
-                    unbindStarted, disposeStarted, unbindTimeoutElapsed,
-                    ringDisposed, PoolVars, FileVars, BugVars >>
+                    sendLoopCompleted, recvEpoch, recvArmed, recvFdRef,
+                    recvRearmPending, pendingRecv, recvSeen, recvDelivered,
+                    sendInFlight, sendOpToken, sendOpParts, sendOpFd,
+                    sendWaitingRetry, sendApp, sendPending, sendHeadRemaining,
+                    sendSent, sendPin, sendReady, cancelInFlight, cancelTargetEpoch,
+                    cancelFd, abortIssued, transportAborted, socketShutdown,
+                    socketClosed, RetryVars, closeRequestQueue, acceptChannel,
+                    acceptArmed, acceptArmedMultishot, eventfdReadArmed, cqQueue,
+                    sqAvail, useMultishotAccept, acceptRetryRequired,
+                    acceptRetryDue, acceptRetryTimerArmed, eventfdReadRetryRequired,
+                    loopPhase, stopping, ringFailed, unbindStarted, disposeStarted,
+                    unbindTimeoutElapsed, ringDisposed, PoolVars, FileVars,
+                    BugVars >>
 
+\* Abort records the reason and leaves the rest to the loop.
 AppRequestAbort ==
     /\ LifecycleAppScenario
-    /\ \E s \in Slots : slotState[s] = "open" /\ ~abortIssued[s]
     /\ \E s \in Slots :
-        /\ slotState[s] = "open"
+        /\ slotState[s] # "free"
+        /\ slotAccepted[s]
         /\ ~abortIssued[s]
         /\ IF ScenarioCloseRelease THEN recvArmed[s] = "armed" ELSE TRUE
         /\ abortIssued' = [abortIssued EXCEPT ![s] = TRUE]
-        /\ closeRequestQueue' = Append(closeRequestQueue, CloseReq(s, slotGen[s], "abort"))
+        /\ closeRequestQueue' = Append(closeRequestQueue, ConnRef(s, slotGen[s]))
         /\ eventfdPending' = TRUE
     /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd, slotFile,
                     outputCompleted, sendLoopCompleted, recvEpoch, recvArmed,
                     recvFdRef, recvRearmPending, pendingRecv, recvSeen,
-                    recvDelivered, sendInFlight, sendOpToken, sendOpParts,
-                    sendOpFd, sendWaitingRetry, sendApp, sendPending,
-                    sendHeadRemaining, sendSent, sendPin, sendReady,
-                    cancelInFlight, cancelTargetEpoch, cancelFd, appCloseIssued,
-                    transportAborted, socketShutdown, socketClosed, RetryVars,
-                    recvResubmitQueue, acceptChannel, schedulerQueue,
-                    acceptArmed, acceptArmedMultishot, eventfdReadArmed,
-                    cqQueue, sqAvail, signalPending, useMultishotAccept,
-                    acceptRetryRequired, acceptRetryDue, acceptRetryTimerArmed,
-                    eventfdReadRetryRequired, loopPhase, stopping, ringFailed,
-                    unbindStarted, disposeStarted, unbindTimeoutElapsed,
-                    ringDisposed, PoolVars, FileVars, BugVars >>
+                    recvDelivered, sendInFlight, sendOpToken, sendOpParts, sendOpFd,
+                    sendWaitingRetry, sendApp, sendPending, sendHeadRemaining,
+                    sendSent, sendPin, sendReady, cancelInFlight, cancelTargetEpoch,
+                    cancelFd, appCloseIssued, transportAborted, socketShutdown,
+                    socketClosed, RetryVars, recvResubmitQueue, acceptChannel,
+                    schedulerQueue, acceptArmed, acceptArmedMultishot,
+                    eventfdReadArmed, cqQueue, sqAvail, signalPending,
+                    useMultishotAccept, acceptRetryRequired, acceptRetryDue,
+                    acceptRetryTimerArmed, eventfdReadRetryRequired, loopPhase,
+                    stopping, ringFailed, unbindStarted, disposeStarted,
+                    unbindTimeoutElapsed, ringDisposed, PoolVars, FileVars,
+                    BugVars >>
 
 FireAcceptRetryTimer ==
     /\ ScenarioAcceptFocused
@@ -1709,33 +1579,66 @@ RequestDisposeTransport ==
     /\ eventfdPending' = TRUE
     /\ UNCHANGED << ConnVars, RetryVars, QueueVars, acceptArmed,
                     acceptArmedMultishot, eventfdReadArmed, cqQueue, sqAvail,
-                    signalPending, useMultishotAccept,
-                    acceptRetryRequired, acceptRetryDue, acceptRetryTimerArmed,
-                    eventfdReadRetryRequired, loopPhase, ringFailed,
-                    unbindTimeoutElapsed, ringDisposed, PoolVars,
-                    FileVars, BugVars >>
+                    signalPending, useMultishotAccept, acceptRetryRequired,
+                    acceptRetryDue, acceptRetryTimerArmed, eventfdReadRetryRequired,
+                    loopPhase, ringFailed, unbindTimeoutElapsed, ringDisposed,
+                    PoolVars, FileVars, BugVars >>
 
+\* Discard: whoever holds a connection nobody will accept aborts it and completes
+\* the application's ends. It waits for nothing.
+Discard(ref) ==
+    LET live == LiveDeferredRef(ref.slot, ref.gen) IN
+    /\ appCloseIssued' = IF live THEN [appCloseIssued EXCEPT ![ref.slot] = TRUE] ELSE appCloseIssued
+    /\ outputCompleted' = IF live THEN [outputCompleted EXCEPT ![ref.slot] = TRUE] ELSE outputCompleted
+    /\ abortIssued' = IF live THEN [abortIssued EXCEPT ![ref.slot] = TRUE] ELSE abortIssued
+    /\ closeRequestQueue' = IF live THEN Append(closeRequestQueue, ref) ELSE closeRequestQueue
+    /\ eventfdPending' = TRUE
+
+\* DisposeCoreAsync empties the accept channel before it asks the loop to close
+\* what is left.
+DisposeDiscardUndelivered ==
+    /\ disposeStarted
+    /\ ~ringDisposed
+    /\ acceptChannel # << >>
+    /\ acceptChannel' = TailOrEmpty(acceptChannel)
+    /\ Discard(Head(acceptChannel))
+    /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd, slotFile,
+                    sendLoopCompleted, recvEpoch, recvArmed, recvFdRef,
+                    recvRearmPending, pendingRecv, recvSeen, recvDelivered,
+                    sendInFlight, sendOpToken, sendOpParts, sendOpFd,
+                    sendWaitingRetry, sendApp, sendPending, sendHeadRemaining,
+                    sendSent, sendPin, sendReady, cancelInFlight, cancelTargetEpoch,
+                    cancelFd, transportAborted, socketShutdown, socketClosed,
+                    RetryVars, recvResubmitQueue, schedulerQueue, acceptArmed,
+                    acceptArmedMultishot, eventfdReadArmed, cqQueue, sqAvail,
+                    signalPending, useMultishotAccept, acceptRetryRequired,
+                    acceptRetryDue, acceptRetryTimerArmed, eventfdReadRetryRequired,
+                    loopPhase, stopping, ringFailed, unbindStarted, disposeStarted,
+                    unbindTimeoutElapsed, ringDisposed, PoolVars, FileVars,
+                    BugVars >>
+
+\* FailRing shuts every connection of the ring down. The cancels are left out: the
+\* loop ends next, and the drain cancels everything (Teardown.tla).
 TriggerRingFailure ==
     /\ ScenarioLifecycleFocused
     /\ ~ringFailed
     /\ ringFailed' = TRUE
     /\ stopping' = TRUE
-    /\ outputCompleted' = [s \in Slots |-> IF slotState[s] # "free" THEN TRUE ELSE outputCompleted[s]]
-    /\ transportAborted' = [s \in Slots |-> IF slotState[s] # "free" THEN TRUE ELSE transportAborted[s]]
-    /\ sendWaitingRetry' = [s \in Slots |-> FALSE]
+    /\ ApplyShutdownTo(LiveSlots)
     /\ eventfdPending' = TRUE
-    /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd, slotFile,
-                    sendLoopCompleted, recvEpoch, recvArmed, recvFdRef,
-                    recvRearmPending, pendingRecv, recvSeen, recvDelivered,
+    /\ UNCHANGED << freeSlots, slotGen, slotAccepted, slotFd, slotFile,
+                    outputCompleted, sendLoopCompleted, recvEpoch, recvArmed,
+                    recvFdRef, recvRearmPending, recvSeen, recvDelivered,
                     sendInFlight, sendOpToken, sendOpParts, sendOpFd, sendApp,
                     sendPending, sendHeadRemaining, sendSent, sendPin, sendReady,
                     cancelInFlight, cancelTargetEpoch, cancelFd, appCloseIssued,
-                    abortIssued, socketShutdown, socketClosed, RetryVars,
-                    QueueVars, acceptArmed, acceptArmedMultishot,
-                    eventfdReadArmed, cqQueue, sqAvail, signalPending,
-                    useMultishotAccept, acceptRetryRequired, acceptRetryDue,
-                    acceptRetryTimerArmed, eventfdReadRetryRequired, loopPhase,
-                    unbindStarted, disposeStarted, unbindTimeoutElapsed,
+                    socketClosed, recvRetryDue, recvRetryTimerArmed,
+                    recvRetryPassActive, recvCancelRetrySet, cancelRetryOriginGen,
+                    cancelRetryOriginEpoch, sendRetrySet, QueueVars, acceptArmed,
+                    acceptArmedMultishot, eventfdReadArmed, cqQueue, sqAvail,
+                    signalPending, useMultishotAccept, acceptRetryRequired,
+                    acceptRetryDue, acceptRetryTimerArmed, eventfdReadRetryRequired,
+                    loopPhase, unbindStarted, disposeStarted, unbindTimeoutElapsed,
                     ringDisposed, PoolVars, FileVars, BugVars >>
 
 UnbindTimeoutExpires ==
@@ -1776,74 +1679,93 @@ LoopDrainScheduler ==
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
                     ringDisposed, PoolVars, FileVars, BugVars >>
 
+\* The finally block of RunSendLoopAsync: the loop is completed, the shutdown is
+\* recorded and applied, and receiving ends, all in one step on the loop's thread.
 LoopMaybeFinishSend ==
     /\ loopPhase = "top"
     /\ \E s \in Slots :
-        /\ slotState[s] # "free"
-        /\ ~sendLoopCompleted[s]
-        /\ outputCompleted[s]
-        /\ (sendPending[s] = << >> \/ transportAborted[s])
-        /\ sendInFlight[s] = "none"
-        /\ ~sendWaitingRetry[s]
-    /\ \E s \in Slots :
-        /\ slotState[s] # "free"
-        /\ ~sendLoopCompleted[s]
-        /\ outputCompleted[s]
-        /\ (sendPending[s] = << >> \/ transportAborted[s])
-        /\ sendInFlight[s] = "none"
-        /\ ~sendWaitingRetry[s]
+        /\ SendLoopCanEnd(s)
         /\ sendLoopCompleted' = [sendLoopCompleted EXCEPT ![s] = TRUE]
-        /\ closeRequestQueue' = Append(closeRequestQueue, CloseReq(s, slotGen[s], "app"))
-        /\ eventfdPending' = IF ScenarioStructuralSafety \/ ScenarioStaleClose THEN eventfdPending ELSE TRUE
-    /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd, slotFile,
+        /\ sendPin' = [sendPin EXCEPT ![s] = NoToken]
+        /\ ApplyShutdownTo({s})
+    /\ UNCHANGED << freeSlots, slotGen, slotAccepted, slotFd, slotFile,
                     outputCompleted, recvEpoch, recvArmed, recvFdRef,
+                    recvRearmPending, recvSeen, recvDelivered, sendInFlight,
+                    sendOpToken, sendOpParts, sendOpFd, sendApp, sendPending,
+                    sendHeadRemaining, sendSent, sendReady, cancelInFlight,
+                    cancelTargetEpoch, cancelFd, appCloseIssued, socketClosed,
+                    recvRetryDue, recvRetryTimerArmed, recvRetryPassActive,
+                    recvCancelRetrySet, cancelRetryOriginGen,
+                    cancelRetryOriginEpoch, sendRetrySet, QueueVars, CtrlVars,
+                    PoolVars, FileVars, BugVars >>
+
+\* DisposeAsync force-close (ProcessLifecycleCommands): shut down every connection
+\* the application has not disposed, including one whose peer ended its side.
+\* Connections it has disposed may finish sending. UnbindAsync alone does not do
+\* this: it only discards what was parked (LoopDiscardParked).
+LoopForceClose ==
+    /\ loopPhase = "top"
+    /\ \E s \in Slots :
+        /\ MustForceClose(s)
+        /\ ApplyShutdownTo({s})
+        /\ CancelReceive(cqQueue, s, RecvOutstanding(cqQueue, s))
+    /\ UNCHANGED << freeSlots, slotGen, slotAccepted, slotFd, slotFile,
+                    outputCompleted, sendLoopCompleted, recvEpoch, recvArmed,
+                    recvFdRef, recvRearmPending, recvSeen, recvDelivered,
+                    sendInFlight, sendOpToken, sendOpParts, sendOpFd, sendApp,
+                    sendPending, sendHeadRemaining, sendSent, sendPin, sendReady,
+                    appCloseIssued, socketClosed, recvRetryDue, recvRetryTimerArmed,
+                    recvRetryPassActive, sendRetrySet, QueueVars, acceptArmed,
+                    acceptArmedMultishot, eventfdReadArmed, cqQueue, signalPending,
+                    eventfdPending, useMultishotAccept, acceptRetryRequired,
+                    acceptRetryDue, acceptRetryTimerArmed, eventfdReadRetryRequired,
+                    loopPhase, stopping, ringFailed, unbindStarted, disposeStarted,
+                    unbindTimeoutElapsed, ringDisposed, PoolVars, FileVars,
+                    BugVars >>
+
+\* FlushPendingAccepts: parked connections enter the channel in order; accepting
+\* resumes once none is left.
+LoopFlushParked ==
+    /\ loopPhase = "top"
+    /\ ~stopping
+    /\ parkedAccepts # << >>
+    /\ Len(acceptChannel) < AcceptQueueCapacity
+    /\ acceptChannel' = Append(acceptChannel, Head(parkedAccepts))
+    /\ parkedAccepts' = TailOrEmpty(parkedAccepts)
+    /\ IF Len(parkedAccepts) = 1 /\ acceptArmed = "none" /\ AcceptRearmEnabled
+          THEN acceptRetryRequired' = TRUE /\ acceptRetryDue' = TRUE
+          ELSE UNCHANGED << acceptRetryRequired, acceptRetryDue >>
+    /\ UNCHANGED << ConnVars, RetryVars, recvResubmitQueue, closeRequestQueue,
+                    schedulerQueue, acceptArmed, acceptArmedMultishot,
+                    eventfdReadArmed, cqQueue, sqAvail, signalPending,
+                    eventfdPending, useMultishotAccept, acceptRetryTimerArmed,
+                    eventfdReadRetryRequired, loopPhase, stopping, ringFailed,
+                    unbindStarted, disposeStarted, unbindTimeoutElapsed,
+                    ringDisposed, availableConnFds, availableRecvTokens,
+                    availableSendTokens, releasedConnFds, FileVars, BugVars >>
+
+\* DiscardParkedAccepts: when unbind reaches the loop, or when the loop ends.
+LoopDiscardParked ==
+    /\ loopPhase \in {"top", "stopped"}
+    /\ stopping
+    /\ parkedAccepts # << >>
+    /\ parkedAccepts' = TailOrEmpty(parkedAccepts)
+    /\ Discard(Head(parkedAccepts))
+    /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd, slotFile,
+                    sendLoopCompleted, recvEpoch, recvArmed, recvFdRef,
                     recvRearmPending, pendingRecv, recvSeen, recvDelivered,
                     sendInFlight, sendOpToken, sendOpParts, sendOpFd,
                     sendWaitingRetry, sendApp, sendPending, sendHeadRemaining,
-                    sendSent, sendPin, sendReady, cancelInFlight,
-                    cancelTargetEpoch, cancelFd, appCloseIssued, abortIssued,
-                    transportAborted, socketShutdown, socketClosed, RetryVars,
-                    recvResubmitQueue, acceptChannel, schedulerQueue,
-                    signalPending, acceptArmed, acceptArmedMultishot,
-                    eventfdReadArmed, cqQueue, sqAvail, useMultishotAccept,
-                    acceptRetryRequired, acceptRetryDue, acceptRetryTimerArmed,
-                    eventfdReadRetryRequired, loopPhase, stopping, ringFailed,
-                    unbindStarted, disposeStarted, unbindTimeoutElapsed,
-                    ringDisposed, PoolVars, FileVars, BugVars >>
-
-\* Queues a forced abort for connections the application still owns. Runs only after DisposeAsync has
-\* started: UnbindAsync alone must not abort live connections. Connections already closing gracefully
-\* ("closing") are left to drain their final response.
-\* DisposeAsync force-close (ProcessLifecycleCommands): abort every connection the
-\* application has not disposed, including one already closing because the peer
-\* ended its side (its send loop would otherwise wait for the application).
-LoopQueueUnbindClose ==
-    /\ loopPhase = "top"
-    /\ disposeStarted
-    /\ \E s \in Slots : slotState[s] \in {"open", "closing"} /\ ~appCloseIssued[s] /\ ~abortIssued[s]
-    /\ \E s \in Slots :
-        /\ slotState[s] \in {"open", "closing"}
-        /\ ~appCloseIssued[s]
-        /\ ~abortIssued[s]
-        /\ abortIssued' = [abortIssued EXCEPT ![s] = TRUE]
-        /\ closeRequestQueue' = Append(closeRequestQueue, CloseReq(s, slotGen[s], "abort"))
-        /\ eventfdPending' = TRUE
-    /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd, slotFile,
-                    outputCompleted, sendLoopCompleted, recvEpoch, recvArmed,
-                    recvFdRef, recvRearmPending, pendingRecv, recvSeen,
-                    recvDelivered, sendInFlight, sendOpToken, sendOpParts,
-                    sendOpFd, sendWaitingRetry, sendApp, sendPending,
-                    sendHeadRemaining, sendSent, sendPin, sendReady,
-                    cancelInFlight, cancelTargetEpoch, cancelFd,
-                    appCloseIssued, transportAborted, socketShutdown,
-                    socketClosed, RetryVars, recvResubmitQueue, acceptChannel,
-                    schedulerQueue, signalPending, acceptArmed,
-                    acceptArmedMultishot, eventfdReadArmed, cqQueue, sqAvail,
-                    useMultishotAccept, acceptRetryRequired, acceptRetryDue,
-                    acceptRetryTimerArmed, eventfdReadRetryRequired, loopPhase,
-                    stopping, ringFailed, unbindStarted, disposeStarted,
-                    unbindTimeoutElapsed, ringDisposed, PoolVars, FileVars,
-                    BugVars >>
+                    sendSent, sendPin, sendReady, cancelInFlight, cancelTargetEpoch,
+                    cancelFd, transportAborted, socketShutdown, socketClosed,
+                    RetryVars, recvResubmitQueue, acceptChannel, schedulerQueue,
+                    acceptArmed, acceptArmedMultishot, eventfdReadArmed, cqQueue,
+                    sqAvail, signalPending, useMultishotAccept, acceptRetryRequired,
+                    acceptRetryDue, acceptRetryTimerArmed, eventfdReadRetryRequired,
+                    loopPhase, stopping, ringFailed, unbindStarted, disposeStarted,
+                    unbindTimeoutElapsed, ringDisposed, availableConnFds,
+                    availableRecvTokens, availableSendTokens, releasedConnFds,
+                    FileVars, BugVars >>
 
 LoopSubmitStaged ==
     /\ loopPhase = "top"
@@ -1870,233 +1792,150 @@ LoopSubmitStaged ==
                     unbindTimeoutElapsed, ringDisposed, PoolVars, FileVars,
                     BugVars >>
 
+\* DrainShutdownRequests. The generation rejects a request for an earlier occupant.
 LoopDrainCloseHead ==
     /\ loopPhase = "top"
-    /\ IF closeRequestQueue = << >>
-          THEN FALSE
-          ELSE LET req == Head(closeRequestQueue) IN
-               /\ closeRequestQueue' = TailOrEmpty(closeRequestQueue)
-               /\ IF req.slot \notin Slots \/ slotState[req.slot] = "free" \/ slotGen[req.slot] /= req.gen
-                     THEN /\ UNCHANGED << slotState, outputCompleted, transportAborted,
-                                          socketShutdown, sendWaitingRetry,
-                                          recvRetrySet, recvCancelRetrySet ,
-                                          recvRetryPassActive, recvRetryPassBlockedOnSq>>
-                     ELSE /\ slotState' = [slotState EXCEPT ![req.slot] = "closing"]
-                          /\ outputCompleted' = [outputCompleted EXCEPT ![req.slot] = TRUE]
-                          /\ transportAborted' =
-                                IF req.kind = "abort"
-                                    THEN [transportAborted EXCEPT ![req.slot] = TRUE]
-                                    ELSE transportAborted
-                          /\ socketShutdown' =
-                                IF req.kind = "abort"
-                                    THEN [socketShutdown EXCEPT ![req.slot] = TRUE]
-                                    ELSE socketShutdown
-                          /\ sendWaitingRetry' =
-                                IF req.kind = "abort"
-                                    THEN [sendWaitingRetry EXCEPT ![req.slot] = FALSE]
-                                    ELSE sendWaitingRetry
-                          /\ recvRetrySet' = recvRetrySet \ {req.slot}
-                          /\ recvCancelRetrySet' =
-                                IF FixStaleCancelSetOnClose
-                                    THEN recvCancelRetrySet \ {req.slot}
-                                    ELSE recvCancelRetrySet
-                          /\ recvRetryPassBlockedOnSq' =
-                                RetryPassBlockedAfterCleanup(
-                                    recvRetrySet \ {req.slot},
-                                    IF FixStaleCancelSetOnClose
-                                        THEN recvCancelRetrySet \ {req.slot}
-                                        ELSE recvCancelRetrySet)
+    /\ closeRequestQueue # << >>
+    /\ LET req == Head(closeRequestQueue)
+           live == LiveDeferredRef(req.slot, req.gen)
+       IN /\ ApplyShutdownTo(IF live THEN {req.slot} ELSE {})
+          /\ CancelReceive(cqQueue, req.slot, live /\ RecvOutstanding(cqQueue, req.slot))
+    /\ closeRequestQueue' = TailOrEmpty(closeRequestQueue)
     /\ UNCHANGED << freeSlots, slotGen, slotAccepted, slotFd, slotFile,
-                    sendLoopCompleted, recvEpoch, recvArmed, recvFdRef,
-                    recvRearmPending, pendingRecv, recvSeen, recvDelivered,
-                    sendInFlight, sendOpToken, sendOpParts, sendOpFd,
-                    sendApp, sendPending, sendHeadRemaining, sendSent,
-                    sendPin, sendReady, cancelInFlight, cancelTargetEpoch,
-                    cancelFd, appCloseIssued, abortIssued, socketClosed,
-                    recvRetryDue, recvRetryTimerArmed, recvRetryPassActive, cancelRetryOriginGen,
-                    cancelRetryOriginEpoch, sendRetrySet, recvResubmitQueue,
-                    acceptChannel, schedulerQueue, signalPending, eventfdPending,
-                    acceptArmed, acceptArmedMultishot, eventfdReadArmed,
-                    cqQueue, sqAvail, useMultishotAccept, acceptRetryRequired,
-                    acceptRetryDue, acceptRetryTimerArmed,
-                    eventfdReadRetryRequired, loopPhase, stopping, ringFailed,
-                    unbindStarted, disposeStarted, unbindTimeoutElapsed,
-                    ringDisposed, PoolVars, FileVars, BugVars >>
-
-LoopDrainRecvResubmitHead ==
-    /\ loopPhase = "top"
-    /\ IF recvResubmitQueue = << >>
-          THEN FALSE
-          ELSE LET req == Head(recvResubmitQueue) IN
-               /\ IF req.slot \notin Slots \/ slotState[req.slot] # "open" \/ slotGen[req.slot] /= req.gen
-                     THEN /\ recvResubmitQueue' = TailOrEmpty(recvResubmitQueue)
-                          /\ UNCHANGED << recvRearmPending, pendingRecv, recvDelivered,
-                                          recvArmed, recvEpoch, recvFdRef, sqAvail,
-                                          recvRetrySet ,
-                                          recvRetryPassActive, recvRetryPassBlockedOnSq>>
-                          /\ UNCHANGED recvCancelRetrySet
-                     ELSE IF pendingRecv[req.slot] # << >>
-                         THEN LET tok == Head(pendingRecv[req.slot])
-                                  rest == TailOrEmpty(pendingRecv[req.slot])
-                              IN
-                              /\ pendingRecv' = [pendingRecv EXCEPT ![req.slot] = rest]
-                              /\ recvDelivered' = [recvDelivered EXCEPT ![req.slot] = Append(@, tok)]
-                              /\ IF rest # << >>
-                                    THEN /\ UNCHANGED << recvResubmitQueue, recvRearmPending,
-                                                        recvArmed, recvEpoch, recvFdRef,
-                                                        sqAvail, recvRetrySet ,
-                                                        recvRetryPassActive, recvRetryPassBlockedOnSq>>
-                                         /\ UNCHANGED recvCancelRetrySet
-                                    ELSE /\ recvRearmPending' = [recvRearmPending EXCEPT ![req.slot] = FALSE]
-                                         /\ IF CanSubmitRecv(req.slot)
-                                               THEN /\ recvArmed' = [recvArmed EXCEPT ![req.slot] = "staged"]
-                                                    /\ recvEpoch' = [recvEpoch EXCEPT ![req.slot] = @ + 1]
-                                                    /\ recvFdRef' = [recvFdRef EXCEPT ![req.slot] = ConnFdRef(req.slot, slotFd, slotFile)]
-                                                    /\ sqAvail' = sqAvail - 1
-                                                    /\ recvRetrySet' = recvRetrySet
-                                                    /\ recvCancelRetrySet' =
-                                                        IF FixCancelRetryGate /\ slotGen[req.slot] = cancelRetryOriginGen[req.slot]
-                                                            THEN recvCancelRetrySet \ {req.slot}
-                                                            ELSE recvCancelRetrySet
-                                               ELSE IF slotState[req.slot] = "open" /\ recvArmed[req.slot] = "none" /\ cancelInFlight[req.slot] = "none"
-                                                   THEN /\ recvRetrySet' = recvRetrySet \cup {req.slot}
-                                                        /\ UNCHANGED << recvArmed, recvEpoch, recvFdRef, sqAvail >>
-                                                        /\ UNCHANGED recvCancelRetrySet
-                                                   ELSE /\ UNCHANGED << recvArmed, recvEpoch, recvFdRef, sqAvail, recvRetrySet , recvRetryPassActive, recvRetryPassBlockedOnSq>>
-                                                        /\ UNCHANGED recvCancelRetrySet
-                                         /\ recvResubmitQueue' = TailOrEmpty(recvResubmitQueue)
-                         ELSE /\ recvRearmPending' = [recvRearmPending EXCEPT ![req.slot] = FALSE]
-                              /\ IF CanSubmitRecv(req.slot)
-                                    THEN /\ recvArmed' = [recvArmed EXCEPT ![req.slot] = "staged"]
-                                         /\ recvEpoch' = [recvEpoch EXCEPT ![req.slot] = @ + 1]
-                                         /\ recvFdRef' = [recvFdRef EXCEPT ![req.slot] = ConnFdRef(req.slot, slotFd, slotFile)]
-                                         /\ sqAvail' = sqAvail - 1
-                                         /\ recvRetrySet' = recvRetrySet
-                                         /\ recvCancelRetrySet' =
-                                             IF FixCancelRetryGate /\ slotGen[req.slot] = cancelRetryOriginGen[req.slot]
-                                                 THEN recvCancelRetrySet \ {req.slot}
-                                                 ELSE recvCancelRetrySet
-                                    ELSE IF slotState[req.slot] = "open" /\ recvArmed[req.slot] = "none" /\ cancelInFlight[req.slot] = "none"
-                                        THEN /\ recvRetrySet' = recvRetrySet \cup {req.slot}
-                                             /\ UNCHANGED << recvArmed, recvEpoch, recvFdRef, sqAvail >>
-                                             /\ UNCHANGED recvCancelRetrySet
-                                        ELSE /\ UNCHANGED << recvArmed, recvEpoch, recvFdRef, sqAvail, recvRetrySet , recvRetryPassActive, recvRetryPassBlockedOnSq>>
-                                             /\ UNCHANGED recvCancelRetrySet
-                              /\ recvResubmitQueue' = TailOrEmpty(recvResubmitQueue)
-                              /\ UNCHANGED << pendingRecv, recvDelivered >>
-    /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd, slotFile,
-                    outputCompleted, sendLoopCompleted, recvSeen, sendInFlight,
-                    sendOpToken, sendOpParts, sendOpFd, sendWaitingRetry,
-                    sendApp, sendPending, sendHeadRemaining, sendSent,
-                    sendPin, sendReady, cancelInFlight, cancelTargetEpoch,
-                    cancelFd, appCloseIssued, abortIssued, transportAborted,
-                    socketShutdown, socketClosed, recvRetryDue,
-                    recvRetryTimerArmed, recvRetryPassActive, recvRetryPassBlockedOnSq,
-                    recvRetryPassBlockedOnSq,
-                    cancelRetryOriginGen, cancelRetryOriginEpoch,
-                    sendRetrySet, closeRequestQueue, acceptChannel,
-                    schedulerQueue, signalPending, eventfdPending, acceptArmed,
-                    acceptArmedMultishot, eventfdReadArmed, cqQueue,
-                    useMultishotAccept, acceptRetryRequired, acceptRetryDue,
-                    acceptRetryTimerArmed, eventfdReadRetryRequired, loopPhase,
-                    stopping, ringFailed, unbindStarted, disposeStarted,
+                    outputCompleted, sendLoopCompleted, recvEpoch, recvArmed,
+                    recvFdRef, recvRearmPending, recvSeen, recvDelivered,
+                    sendInFlight, sendOpToken, sendOpParts, sendOpFd, sendApp,
+                    sendPending, sendHeadRemaining, sendSent, sendPin, sendReady,
+                    appCloseIssued, socketClosed, recvRetryDue, recvRetryTimerArmed,
+                    recvRetryPassActive, sendRetrySet, recvResubmitQueue,
+                    acceptChannel, schedulerQueue, acceptArmed,
+                    acceptArmedMultishot, eventfdReadArmed, cqQueue, signalPending,
+                    eventfdPending, useMultishotAccept, acceptRetryRequired,
+                    acceptRetryDue, acceptRetryTimerArmed, eventfdReadRetryRequired,
+                    loopPhase, stopping, ringFailed, unbindStarted, disposeStarted,
                     unbindTimeoutElapsed, ringDisposed, PoolVars, FileVars,
                     BugVars >>
 
-LoopTryFinalizeClosing ==
+\* DrainRecvResubmitQueue / ResumeReceiveAfterFlush: a paused flush has settled.
+LoopDrainRecvResubmitHead ==
     /\ loopPhase = "top"
-    /\ \E s \in Slots : slotState[s] = "closing"
+    /\ recvResubmitQueue # << >>
+    /\ LET req == Head(recvResubmitQueue)
+           s == req.slot
+           more == req.gen = slotGen[s] /\ slotState[s] = "open" /\ ~req.readerDone /\ Len(pendingRecv[s]) > 1
+       IN
+       /\ recvResubmitQueue' = IF more THEN recvResubmitQueue ELSE TailOrEmpty(recvResubmitQueue)
+       /\ IF slotState[s] # "open" \/ slotGen[s] # req.gen
+             THEN UNCHANGED << ConnVars, RetryVars, sqAvail >>
+             \* The application completed its reader: receiving ends and the armed
+             \* receive is cancelled; sending goes on.
+             ELSE IF req.readerDone
+                 THEN /\ EndReceiveFor({s})
+                      /\ recvRearmPending' = [recvRearmPending EXCEPT ![s] = FALSE]
+                      /\ CancelReceive(cqQueue, s, RecvOutstanding(cqQueue, s))
+                      /\ UNCHANGED << freeSlots, slotGen, slotAccepted, slotFd, slotFile,
+                                      outputCompleted, sendLoopCompleted, recvEpoch, recvArmed,
+                                      recvFdRef, recvSeen, recvDelivered, sendInFlight, sendOpToken,
+                                      sendOpParts, sendOpFd, sendWaitingRetry, sendApp, sendPending,
+                                      sendHeadRemaining, sendSent, sendPin, sendReady, appCloseIssued,
+                                      abortIssued, transportAborted, socketShutdown, socketClosed,
+                                      recvRetryDue, recvRetryTimerArmed, recvRetryPassActive,
+                                      sendRetrySet >>
+                 ELSE /\ pendingRecv' = [pendingRecv EXCEPT ![s] = TailOrEmpty(@)]
+                      /\ recvDelivered' =
+                            IF pendingRecv[s] = << >>
+                                THEN recvDelivered
+                                ELSE [recvDelivered EXCEPT ![s] = Append(@, Head(pendingRecv[s]))]
+                      /\ recvRearmPending' = [recvRearmPending EXCEPT ![s] = more]
+                      /\ ArmReceive(s, ~more /\ ReceiveIdle(cqQueue, s))
+                      /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd, slotFile,
+                                      outputCompleted, sendLoopCompleted, recvSeen, sendInFlight,
+                                      sendOpToken, sendOpParts, sendOpFd, sendWaitingRetry, sendApp,
+                                      sendPending, sendHeadRemaining, sendSent, sendPin, sendReady,
+                                      cancelInFlight, cancelTargetEpoch, cancelFd, appCloseIssued,
+                                      abortIssued, transportAborted, socketShutdown, socketClosed,
+                                      recvRetryDue, recvRetryTimerArmed, recvRetryPassActive,
+                                      recvRetryPassBlockedOnSq, cancelRetryOriginGen,
+                                      cancelRetryOriginEpoch, sendRetrySet >>
+    /\ UNCHANGED << closeRequestQueue, acceptChannel, schedulerQueue, acceptArmed,
+                    acceptArmedMultishot, eventfdReadArmed, cqQueue, signalPending,
+                    eventfdPending, useMultishotAccept, acceptRetryRequired,
+                    acceptRetryDue, acceptRetryTimerArmed, eventfdReadRetryRequired,
+                    loopPhase, stopping, ringFailed, unbindStarted, disposeStarted,
+                    unbindTimeoutElapsed, ringDisposed, PoolVars, FileVars,
+                    BugVars >>
+
+\* TryFinalize. The source calls it from whatever was the last thing to end; here it
+\* is a step of its own, before the loop leaves the current phase or later.
+LoopTryFinalize ==
+    /\ loopPhase \in {"top", "process"}
     /\ \E s \in Slots :
-        /\ slotState[s] = "closing"
-        /\ IF NeedShutdownForClose(s)
-              THEN /\ socketShutdown' = [socketShutdown EXCEPT ![s] = TRUE]
-                   /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted,
-                                   slotFd, slotFile, outputCompleted,
-                                   sendLoopCompleted, recvEpoch, recvArmed,
-                                   recvFdRef, recvRearmPending, pendingRecv,
-                                   recvSeen, recvDelivered, sendInFlight,
-                                   sendOpToken, sendOpParts, sendOpFd,
-                                   sendWaitingRetry, sendApp, sendPending,
-                                   sendHeadRemaining, sendSent, sendPin,
-                                   sendReady, cancelInFlight, cancelTargetEpoch,
-                                   cancelFd, appCloseIssued, abortIssued,
-                                   transportAborted, socketClosed, RetryVars,
-                                   QueueVars, acceptArmed, acceptArmedMultishot,
-                                   eventfdReadArmed, cqQueue, sqAvail,
-                                   signalPending, eventfdPending,
-                                   useMultishotAccept, acceptRetryRequired,
-                                   acceptRetryDue, acceptRetryTimerArmed,
-                                   eventfdReadRetryRequired, loopPhase,
-                                   stopping, ringFailed, unbindStarted,
-                                   disposeStarted, unbindTimeoutElapsed,
-                                   ringDisposed, PoolVars, FileVars, BugVars >>
-              ELSE IF CanReleaseClosing(s)
-                  THEN /\ freeSlots' = Append(freeSlots, s)
-                       /\ slotState' = [slotState EXCEPT ![s] = "free"]
-                       /\ slotAccepted' = [slotAccepted EXCEPT ![s] = FALSE]
-                       /\ slotFd' = [slotFd EXCEPT ![s] = NoFd]
-                       /\ outputCompleted' = [outputCompleted EXCEPT ![s] = FALSE]
-                       /\ sendLoopCompleted' = [sendLoopCompleted EXCEPT ![s] = TRUE]
-                       /\ recvArmed' = [recvArmed EXCEPT ![s] = "none"]
-                       /\ recvFdRef' = [recvFdRef EXCEPT ![s] = NoFd]
-                       /\ recvRearmPending' = [recvRearmPending EXCEPT ![s] = FALSE]
-                       /\ pendingRecv' = [pendingRecv EXCEPT ![s] = << >>]
-                       /\ recvSeen' = [recvSeen EXCEPT ![s] = << >>]
-                       /\ recvDelivered' = [recvDelivered EXCEPT ![s] = << >>]
-                       /\ sendInFlight' = [sendInFlight EXCEPT ![s] = "none"]
-                       /\ sendOpToken' = [sendOpToken EXCEPT ![s] = NoToken]
-                       /\ sendOpParts' = [sendOpParts EXCEPT ![s] = 0]
-                       /\ sendOpFd' = [sendOpFd EXCEPT ![s] = NoFd]
-                       /\ sendWaitingRetry' = [sendWaitingRetry EXCEPT ![s] = FALSE]
-                       /\ sendApp' = [sendApp EXCEPT ![s] = << >>]
-                       /\ sendPending' = [sendPending EXCEPT ![s] = << >>]
-                       /\ sendHeadRemaining' = [sendHeadRemaining EXCEPT ![s] = 0]
-                       /\ sendSent' = [sendSent EXCEPT ![s] = << >>]
-                       /\ sendPin' = [sendPin EXCEPT ![s] = NoToken]
-                       /\ sendReady' = sendReady \ {s}
-                       /\ cancelInFlight' = [cancelInFlight EXCEPT ![s] = "none"]
-                       /\ cancelTargetEpoch' = [cancelTargetEpoch EXCEPT ![s] = 0]
-                       /\ cancelFd' = [cancelFd EXCEPT ![s] = NoFd]
-                       /\ transportAborted' = [transportAborted EXCEPT ![s] = FALSE]
-                       /\ socketShutdown' = [socketShutdown EXCEPT ![s] = FALSE]
-                       /\ socketClosed' = [socketClosed EXCEPT ![s] = TRUE]
-                       /\ releasedConnFds' = IF slotFd[s] = NoFd THEN releasedConnFds ELSE releasedConnFds \cup {slotFd[s]}
-                       /\ recvRetrySet' = recvRetrySet \ {s}
-                       /\ recvCancelRetrySet' = IF FixStaleCancelSetOnClose THEN recvCancelRetrySet \ {s} ELSE recvCancelRetrySet
-                       /\ recvRetryPassBlockedOnSq' =
-                             RetryPassBlockedAfterCleanup(
-                                 recvRetrySet \ {s},
-                                 IF FixStaleCancelSetOnClose
-                                     THEN recvCancelRetrySet \ {s}
-                                     ELSE recvCancelRetrySet)
-                       /\ IF slotFile[s] = NoFile
-                             THEN /\ slotFile' = slotFile
-                                  /\ fileSlotOwner' = fileSlotOwner
-                                  /\ freeFileSlots' = freeFileSlots
-                             ELSE /\ slotFile' = [slotFile EXCEPT ![s] = NoFile]
-                                  /\ fileSlotOwner' = [fileSlotOwner EXCEPT ![slotFile[s]] = OwnerFree]
-                                  /\ freeFileSlots' = Append(freeFileSlots, slotFile[s])
-                       /\ UNCHANGED << slotGen, recvEpoch, appCloseIssued,
-                                       abortIssued, recvRetryDue,
-                                       recvRetryTimerArmed,
-                                       recvRetryPassActive,
-                                       cancelRetryOriginGen,
-                                       cancelRetryOriginEpoch, sendRetrySet,
-                                       recvResubmitQueue, closeRequestQueue,
-                                       acceptChannel, schedulerQueue,
-                                       signalPending, eventfdPending,
-                                       acceptArmed, acceptArmedMultishot,
-                                       eventfdReadArmed, cqQueue, sqAvail,
-                                       useMultishotAccept, acceptRetryRequired,
-                                       acceptRetryDue, acceptRetryTimerArmed,
-                                       eventfdReadRetryRequired, loopPhase,
-                                       stopping, ringFailed, unbindStarted,
-                                       disposeStarted, unbindTimeoutElapsed,
-                                       ringDisposed, availableConnFds,
-                                       availableRecvTokens, availableSendTokens,
-                                       acceptChannelDrops, nextFileSlot,
-                                       BugVars >>
-                  ELSE UNCHANGED Vars
+        /\ CanFinalize(s)
+        /\ freeSlots' = Append(freeSlots, s)
+        /\ slotState' = [slotState EXCEPT ![s] = "free"]
+        /\ slotAccepted' = [slotAccepted EXCEPT ![s] = FALSE]
+        /\ slotFd' = [slotFd EXCEPT ![s] = NoFd]
+        /\ outputCompleted' = [outputCompleted EXCEPT ![s] = FALSE]
+        /\ sendLoopCompleted' = [sendLoopCompleted EXCEPT ![s] = TRUE]
+        /\ recvArmed' = [recvArmed EXCEPT ![s] = "none"]
+        /\ recvFdRef' = [recvFdRef EXCEPT ![s] = NoFd]
+        /\ recvRearmPending' = [recvRearmPending EXCEPT ![s] = FALSE]
+        /\ pendingRecv' = [pendingRecv EXCEPT ![s] = << >>]
+        /\ recvSeen' = [recvSeen EXCEPT ![s] = << >>]
+        /\ recvDelivered' = [recvDelivered EXCEPT ![s] = << >>]
+        /\ sendInFlight' = [sendInFlight EXCEPT ![s] = "none"]
+        /\ sendOpToken' = [sendOpToken EXCEPT ![s] = NoToken]
+        /\ sendOpParts' = [sendOpParts EXCEPT ![s] = 0]
+        /\ sendOpFd' = [sendOpFd EXCEPT ![s] = NoFd]
+        /\ sendWaitingRetry' = [sendWaitingRetry EXCEPT ![s] = FALSE]
+        /\ sendApp' = [sendApp EXCEPT ![s] = << >>]
+        /\ sendPending' = [sendPending EXCEPT ![s] = << >>]
+        /\ sendHeadRemaining' = [sendHeadRemaining EXCEPT ![s] = 0]
+        /\ sendSent' = [sendSent EXCEPT ![s] = << >>]
+        /\ sendPin' = [sendPin EXCEPT ![s] = NoToken]
+        /\ sendReady' = sendReady \ {s}
+        /\ cancelInFlight' = [cancelInFlight EXCEPT ![s] = "none"]
+        /\ cancelTargetEpoch' = [cancelTargetEpoch EXCEPT ![s] = 0]
+        /\ cancelFd' = [cancelFd EXCEPT ![s] = NoFd]
+        /\ transportAborted' = [transportAborted EXCEPT ![s] = FALSE]
+        /\ socketShutdown' = [socketShutdown EXCEPT ![s] = FALSE]
+        /\ socketClosed' = [socketClosed EXCEPT ![s] = TRUE]
+        /\ releasedConnFds' = IF slotFd[s] = NoFd THEN releasedConnFds ELSE releasedConnFds \cup {slotFd[s]}
+        /\ recvRetrySet' = recvRetrySet \ {s}
+        /\ recvCancelRetrySet' = IF FixStaleCancelSetOnClose THEN recvCancelRetrySet \ {s} ELSE recvCancelRetrySet
+        /\ recvRetryPassBlockedOnSq' =
+              RetryPassBlockedAfterCleanup(
+                  recvRetrySet \ {s},
+                  IF FixStaleCancelSetOnClose
+                      THEN recvCancelRetrySet \ {s}
+                      ELSE recvCancelRetrySet)
+        /\ IF slotFile[s] = NoFile
+              THEN /\ slotFile' = slotFile
+                   /\ fileSlotOwner' = fileSlotOwner
+                   /\ freeFileSlots' = freeFileSlots
+              ELSE /\ slotFile' = [slotFile EXCEPT ![s] = NoFile]
+                   /\ fileSlotOwner' = [fileSlotOwner EXCEPT ![slotFile[s]] = OwnerFree]
+                   /\ freeFileSlots' = Append(freeFileSlots, slotFile[s])
+        /\ UNCHANGED << slotGen, recvEpoch, appCloseIssued,
+                        abortIssued, recvRetryDue,
+                        recvRetryTimerArmed,
+                        recvRetryPassActive,
+                        cancelRetryOriginGen,
+                        cancelRetryOriginEpoch, sendRetrySet,
+                        recvResubmitQueue, closeRequestQueue,
+                        acceptChannel, schedulerQueue,
+                        signalPending, eventfdPending,
+                        acceptArmed, acceptArmedMultishot,
+                        eventfdReadArmed, cqQueue, sqAvail,
+                        useMultishotAccept, acceptRetryRequired,
+                        acceptRetryDue, acceptRetryTimerArmed,
+                        eventfdReadRetryRequired, loopPhase,
+                        stopping, ringFailed, unbindStarted,
+                        disposeStarted, unbindTimeoutElapsed,
+                        ringDisposed, availableConnFds,
+                        availableRecvTokens, availableSendTokens,
+                        parkedAccepts, nextFileSlot,
+                        BugVars >>
 
 LoopRunSendReady ==
     /\ loopPhase = "top"
@@ -2104,7 +1943,8 @@ LoopRunSendReady ==
     /\ \E s \in sendReady : TRUE
     /\ \E s \in sendReady :
         /\ sendReady' = sendReady \ {s}
-        /\ IF slotState[s] = "free" \/ sendLoopCompleted[s] \/ sendPending[s] = << >> \/ sendInFlight[s] # "none" \/ sendWaitingRetry[s]
+        /\ IF slotState[s] = "free" \/ sendLoopCompleted[s] \/ transportAborted[s] \/ sendPending[s] = << >>
+                \/ SendOutstanding(cqQueue, s) \/ sendWaitingRetry[s]
               THEN /\ UNCHANGED << sendInFlight, sendOpToken, sendOpParts,
                                   sendOpFd, sendWaitingRetry, sendPin,
                                   sendRetrySet, sqAvail ,
@@ -2200,7 +2040,7 @@ LoopStop ==
     /\ loopPhase \in {"top", "wait", "after", "parked"}
     /\ stopping
     /\ ~HasStagedOps
-    /\ (ringFailed \/ (disposeStarted /\ (AllSlotsFree \/ unbindTimeoutElapsed)))
+    /\ (ringFailed \/ (disposeStarted /\ acceptChannel = << >> /\ (AllSlotsFree \/ unbindTimeoutElapsed)))
     /\ loopPhase' = "stopped"
     /\ UNCHANGED << ConnVars, RetryVars, QueueVars, acceptArmed,
                     acceptArmedMultishot, eventfdReadArmed, cqQueue, sqAvail,
@@ -2348,31 +2188,31 @@ ProcessAcceptCqe ==
                                                      stopping, ringFailed, unbindStarted,
                                                      disposeStarted, unbindTimeoutElapsed,
                                                      ringDisposed, availableRecvTokens,
-                                                     availableSendTokens, acceptChannelDrops,
+                                                     availableSendTokens, parkedAccepts,
                                                      FileVars,  acceptArmed,
                                                      acceptArmedMultishot >>
                                 ELSE LET s == LastOf(freeSlots)
                                          gen == slotGen[s] + 1
-                                         canQueue == Len(acceptChannel) < AcceptQueueCapacity
+                                         canQueue == parkedAccepts = << >> /\ Len(acceptChannel) < AcceptQueueCapacity
                                          allocFromFree == Len(freeFileSlots) > 0
                                          haveFresh == nextFileSlot <= SlotCount + 1
                                          fileSlot == IF ~UseRegisteredFiles THEN NoFile
                                                      ELSE IF allocFromFree THEN LastOf(freeFileSlots)
                                                      ELSE IF haveFresh THEN nextFileSlot
                                                      ELSE NoFile
-                                         canStageRecv == canQueue /\ sqAvail > 0
+                                         canStageRecv == sqAvail > 0
                                          sqAfterRecv == sqAvail - BoolToNat(canStageRecv)
                                          keepAccept == cqe.more
-                                         rearmAccept == AcceptRearmEnabled /\ ~cqe.more /\ ~stopping /\ sqAfterRecv > 0
+                                         rearmAccept == AcceptRearmEnabled /\ canQueue /\ ~cqe.more /\ ~stopping /\ sqAfterRecv > 0
                                      IN
                                      /\ freeSlots' = PopLast(freeSlots)
-                                     /\ slotState' = [slotState EXCEPT ![s] = IF canQueue THEN "open" ELSE "closing"]
+                                     /\ slotState' = [slotState EXCEPT ![s] = "open"]
                                      /\ slotGen' = [slotGen EXCEPT ![s] = gen]
                                      /\ slotAccepted' = [slotAccepted EXCEPT ![s] = FALSE]
                                      /\ slotFd' = [slotFd EXCEPT ![s] = cqe.token]
                                      /\ slotFile' = [slotFile EXCEPT ![s] = fileSlot]
-                                     /\ outputCompleted' = [outputCompleted EXCEPT ![s] = ~canQueue]
-                                     /\ sendLoopCompleted' = [sendLoopCompleted EXCEPT ![s] = ~canQueue]
+                                     /\ outputCompleted' = [outputCompleted EXCEPT ![s] = FALSE]
+                                     /\ sendLoopCompleted' = [sendLoopCompleted EXCEPT ![s] = FALSE]
                                      /\ recvEpoch' = [recvEpoch EXCEPT ![s] = IF canStageRecv THEN 1 ELSE 0]
                                      /\ recvArmed' = [recvArmed EXCEPT ![s] = IF canStageRecv THEN "staged" ELSE "none"]
                                      /\ recvFdRef' = [recvFdRef EXCEPT ![s] = IF canStageRecv THEN (IF fileSlot # NoFile THEN fileSlot ELSE cqe.token) ELSE NoFd]
@@ -2396,13 +2236,14 @@ ProcessAcceptCqe ==
                                      /\ cancelFd' = [cancelFd EXCEPT ![s] = NoFd]
                                      /\ appCloseIssued' = [appCloseIssued EXCEPT ![s] = FALSE]
                                      /\ abortIssued' = [abortIssued EXCEPT ![s] = FALSE]
-                                     /\ transportAborted' = [transportAborted EXCEPT ![s] = ~canQueue]
-                                     /\ socketShutdown' = [socketShutdown EXCEPT ![s] = ~canQueue]
+                                     /\ transportAborted' = [transportAborted EXCEPT ![s] = FALSE]
+                                     /\ socketShutdown' = [socketShutdown EXCEPT ![s] = FALSE]
                                      /\ socketClosed' = [socketClosed EXCEPT ![s] = FALSE]
-                                     /\ recvRetrySet' = IF canQueue /\ ~canStageRecv THEN recvRetrySet \cup {s} ELSE recvRetrySet
+                                     /\ recvRetrySet' = IF ~canStageRecv THEN recvRetrySet \cup {s} ELSE recvRetrySet
                                      /\ recvCancelRetrySet' = recvCancelRetrySet
                                      /\ acceptChannel' = IF canQueue THEN Append(acceptChannel, ConnRef(s, gen)) ELSE acceptChannel
-                                     /\ acceptChannelDrops' = IF canQueue THEN acceptChannelDrops ELSE acceptChannelDrops + 1
+                                     \* DeliverAccepted: a full channel parks the connection and pauses accepting.
+                                     /\ parkedAccepts' = IF canQueue THEN parkedAccepts ELSE Append(parkedAccepts, ConnRef(s, gen))
                                      /\ IF fileSlot = NoFile
                                            THEN /\ fileSlotOwner' = fileSlotOwner
                                                 /\ nextFileSlot' = nextFileSlot
@@ -2417,7 +2258,7 @@ ProcessAcceptCqe ==
                                      /\ acceptArmed' = IF keepAccept THEN "armed" ELSE IF rearmAccept THEN "staged" ELSE "none"
                                      /\ acceptArmedMultishot' = IF keepAccept THEN TRUE ELSE IF rearmAccept THEN useMultishotAccept ELSE FALSE
                                      /\ sqAvail' = sqAvail - BoolToNat(canStageRecv) - BoolToNat(rearmAccept)
-                                     /\ acceptRetryRequired' = IF (AcceptRearmEnabled /\ ~cqe.more /\ ~stopping /\ ~rearmAccept) THEN TRUE ELSE FALSE
+                                     /\ acceptRetryRequired' = (AcceptRearmEnabled /\ canQueue /\ ~cqe.more /\ ~stopping /\ ~rearmAccept)
                                      /\ acceptRetryDue' = TRUE
                                      /\ UNCHANGED << useMultishotAccept, acceptRetryTimerArmed,
                                                      eventfdReadRetryRequired, loopPhase,
@@ -2477,11 +2318,10 @@ ProcessSendCqe ==
                                          ringDisposed, PoolVars, FileVars >>
                      ELSE /\ DispatchRecord("send", TRUE, TRUE)
                           /\ (IF cqe.outcome = "abort"
-                                THEN /\ outputCompleted' = [outputCompleted EXCEPT ![cqe.slot] = TRUE]
-                                  /\ transportAborted' = [transportAborted EXCEPT ![cqe.slot] = TRUE]
+                                THEN /\ transportAborted' = [transportAborted EXCEPT ![cqe.slot] = TRUE]
                                   /\ sendPin' = [sendPin EXCEPT ![cqe.slot] = NoToken]
                                   /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted,
-                                                  slotFd, slotFile, sendLoopCompleted,
+                                                  slotFd, slotFile, outputCompleted, sendLoopCompleted,
                                                   recvEpoch, recvArmed, recvFdRef,
                                                   recvRearmPending, pendingRecv, recvSeen,
                                                   recvDelivered, sendInFlight, sendOpToken,
@@ -2577,42 +2417,33 @@ ProcessCancelCqe ==
                                          disposeStarted, unbindTimeoutElapsed,
                                          ringDisposed, PoolVars, FileVars >>
                      ELSE /\ DispatchRecord("cancel", TRUE, TRUE)
-                          /\ (IF UseBufferRing /\ slotState[cqe.slot] = "open" /\ ~recvRearmPending[cqe.slot] /\ recvArmed[cqe.slot] = "none" /\ cancelInFlight[cqe.slot] = "none" /\ recvEpoch[cqe.slot] < MaxRecvEpoch /\ sqAvail > 0
-                               THEN /\ recvArmed' = [recvArmed EXCEPT ![cqe.slot] = "staged"]
-                                    /\ recvEpoch' = [recvEpoch EXCEPT ![cqe.slot] = @ + 1]
-                                    /\ recvFdRef' = [recvFdRef EXCEPT ![cqe.slot] = ConnFdRef(cqe.slot, slotFd, slotFile)]
-                                    /\ sqAvail' = sqAvail - 1
-                                    /\ recvRetrySet' = recvRetrySet
-                               ELSE IF UseBufferRing /\ slotState[cqe.slot] = "open" /\ ~recvRearmPending[cqe.slot] /\ recvArmed[cqe.slot] = "none" /\ cancelInFlight[cqe.slot] = "none"
-                                    THEN /\ recvRetrySet' = recvRetrySet \cup {cqe.slot}
-                                         /\ UNCHANGED << recvArmed, recvEpoch, recvFdRef, sqAvail >>
-                                    ELSE /\ UNCHANGED << recvArmed, recvEpoch, recvFdRef, sqAvail, recvRetrySet , recvRetryPassActive, recvRetryPassBlockedOnSq>>)
-                  /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted,
-                                  slotFd, slotFile, outputCompleted,
-                                  sendLoopCompleted, recvRearmPending,
-                                  pendingRecv, recvSeen, recvDelivered,
-                                  sendInFlight, sendOpToken, sendOpParts,
-                                  sendOpFd, sendWaitingRetry, sendApp,
-                                  sendPending, sendHeadRemaining, sendSent,
-                                  sendPin, sendReady, cancelInFlight,
-                                  cancelTargetEpoch, cancelFd,
-                                  appCloseIssued, abortIssued,
-                                  transportAborted, socketShutdown,
-                                  socketClosed, recvRetryDue,
-                                  recvRetryTimerArmed, recvRetryPassActive, recvRetryPassBlockedOnSq, recvCancelRetrySet,
-                                  cancelRetryOriginGen,
-                                  cancelRetryOriginEpoch, sendRetrySet,
-                                  recvResubmitQueue, closeRequestQueue,
-                                  acceptChannel, schedulerQueue,
-                                  acceptArmed, acceptArmedMultishot,
-                                  eventfdReadArmed, signalPending,
-                                  eventfdPending, useMultishotAccept,
-                                  acceptRetryRequired, acceptRetryDue,
-                                  acceptRetryTimerArmed,
-                                  eventfdReadRetryRequired, loopPhase,
-                                  stopping, ringFailed, unbindStarted,
-                                  disposeStarted, unbindTimeoutElapsed,
-                                  ringDisposed, PoolVars, FileVars >>)
+                          /\ ArmReceive(cqe.slot,
+                                ReceiveIdle(TailOrEmpty(cqQueue), cqe.slot) /\ ~recvRearmPending[cqe.slot])
+                          /\ UNCHANGED << freeSlots, slotState, slotGen,
+                                          slotAccepted, slotFd, slotFile,
+                                          outputCompleted, sendLoopCompleted,
+                                          recvRearmPending, pendingRecv, recvSeen,
+                                          recvDelivered, sendInFlight, sendOpToken,
+                                          sendOpParts, sendOpFd, sendWaitingRetry,
+                                          sendApp, sendPending, sendHeadRemaining,
+                                          sendSent, sendPin, sendReady,
+                                          cancelInFlight, cancelTargetEpoch,
+                                          cancelFd, appCloseIssued, abortIssued,
+                                          transportAborted, socketShutdown,
+                                          socketClosed, recvRetryDue,
+                                          recvRetryTimerArmed, recvRetryPassActive,
+                                          recvRetryPassBlockedOnSq,
+                                          cancelRetryOriginGen,
+                                          cancelRetryOriginEpoch, sendRetrySet,
+                                          QueueVars, acceptArmed,
+                                          acceptArmedMultishot, eventfdReadArmed,
+                                          signalPending, eventfdPending,
+                                          useMultishotAccept, acceptRetryRequired,
+                                          acceptRetryDue, acceptRetryTimerArmed,
+                                          eventfdReadRetryRequired, loopPhase,
+                                          stopping, ringFailed, unbindStarted,
+                                          disposeStarted, unbindTimeoutElapsed,
+                                          ringDisposed, PoolVars, FileVars >>)
 
 ProcessToAfter ==
     /\ loopPhase = "process"
@@ -2630,21 +2461,31 @@ ProcessToAfter ==
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
                     ringDisposed, PoolVars, FileVars, BugVars >>
 
-CanProcessRecvRetry(s) ==
-    \/ slotState[s] # "open"
-    \/ recvArmed[s] # "none"
-    \/ cancelInFlight[s] # "none"
+\* ProcessRecvRetry drops a retry that a shutdown, a receive, a cancel or a paused
+\* flush has overtaken. It does not look at "ended": see EndedReceiveIsNotRetried.
+DropsRecvRetry(s) ==
+    \/ slotState[s] = "free"
+    \/ socketShutdown[s]
+    \/ RecvOutstanding(cqQueue, s)
+    \/ CancelOutstanding(cqQueue, s)
+    \/ recvRearmPending[s]
     \/ recvEpoch[s] = MaxRecvEpoch
-    \/ (slotState[s] = "open" /\ recvArmed[s] = "none" /\ cancelInFlight[s] = "none" /\ recvEpoch[s] < MaxRecvEpoch /\ ~recvRetryPassBlockedOnSq)
+
+CanProcessRecvRetry(s) ==
+    DropsRecvRetry(s) \/ ~recvRetryPassBlockedOnSq
 
 HasRetryRecvWork ==
     recvRetryPassActive /\ \E s \in recvRetrySet : CanProcessRecvRetry(s)
 
+\* ProcessRecvCancelRetry. Also after a shutdown: the connection cannot finish
+\* while its receive is armed.
+DropsCancelRetry(s) ==
+    slotState[s] = "free" \/ ~RecvOutstanding(cqQueue, s)
+
 CanProcessCancelRetry(s) ==
-    \/ slotState[s] # "open"
-    \/ recvArmed[s] = "none"
+    \/ DropsCancelRetry(s)
     \/ (FixCancelRetryGate /\ (slotGen[s] # cancelRetryOriginGen[s] \/ recvEpoch[s] # cancelRetryOriginEpoch[s]))
-    \/ (cancelInFlight[s] = "none" /\ ~recvRetryPassBlockedOnSq)
+    \/ (~CancelOutstanding(cqQueue, s) /\ ~recvRetryPassBlockedOnSq)
 
 HasRetryCancelWork ==
     recvRetryPassActive /\ ~HasRetryRecvWork /\ \E s \in recvCancelRetrySet : CanProcessCancelRetry(s)
@@ -2657,7 +2498,7 @@ CanAfterRetryCancel ==
 
 CanAfterRetryAccept ==
     /\ (~recvRetryPassActive \/ (~HasRetryRecvWork /\ ~HasRetryCancelWork))
-    /\ acceptRetryRequired /\ acceptRetryDue /\ ~stopping /\ acceptArmed = "none" /\ sqAvail > 0
+    /\ acceptRetryRequired /\ acceptRetryDue /\ ~stopping /\ parkedAccepts = << >> /\ acceptArmed = "none" /\ sqAvail > 0
 
 CanAfterRetryEventfd ==
     /\ (~recvRetryPassActive \/ (~HasRetryRecvWork /\ ~HasRetryCancelWork))
@@ -2668,7 +2509,7 @@ AfterRetryRecvOne ==
     /\ CanAfterRetryRecv
     /\ \E s \in recvRetrySet :
         /\ CanProcessRecvRetry(s)
-        /\ IF slotState[s] # "open" \/ recvArmed[s] # "none" \/ cancelInFlight[s] # "none" \/ recvEpoch[s] = MaxRecvEpoch
+        /\ IF DropsRecvRetry(s)
               THEN /\ recvRetrySet' = recvRetrySet \ {s}
                    /\ UNCHANGED << recvArmed, recvEpoch, recvFdRef, sqAvail >>
                    /\ UNCHANGED recvCancelRetrySet
@@ -2710,7 +2551,7 @@ AfterRetryCancelOne ==
     /\ CanAfterRetryCancel
     /\ \E s \in recvCancelRetrySet :
         /\ CanProcessCancelRetry(s)
-        /\ IF slotState[s] # "open" \/ recvArmed[s] = "none"
+        /\ IF DropsCancelRetry(s)
               THEN /\ recvCancelRetrySet' = recvCancelRetrySet \ {s}
                    /\ UNCHANGED << cancelInFlight, cancelTargetEpoch, cancelFd,
                                    sqAvail >>
@@ -2789,7 +2630,7 @@ AfterResumeSend ==
        /\ sendReady' = sendReady \cup resumed
        /\ sendWaitingRetry' = [s \in Slots |-> IF s \in resumed THEN FALSE ELSE sendWaitingRetry[s]]
        /\ sendRetrySet' = {}
-       /\ loopPhase' = IF disposeStarted /\ (ringFailed \/ AllSlotsFree \/ unbindTimeoutElapsed) THEN "stopped" ELSE "top"
+       /\ loopPhase' = IF disposeStarted /\ (ringFailed \/ (acceptChannel = << >> /\ (AllSlotsFree \/ unbindTimeoutElapsed))) THEN "stopped" ELSE "top"
     /\ UNCHANGED << freeSlots, slotState, slotGen, slotAccepted, slotFd, slotFile,
                     outputCompleted, sendLoopCompleted, recvEpoch, recvArmed,
                     recvFdRef, recvRearmPending, pendingRecv, recvSeen,
@@ -2810,8 +2651,12 @@ AfterResumeSend ==
                     ringDisposed, PoolVars, FileVars, BugVars >>
 
 \* Source traceability: this models the bounded snapshot drain
-\* (ListenerStoppedCompletionDrain) that DisposeAsync now runs only when a ring is
-\* quarantined. Normal disposal instead drains on the owner thread until the
+\* (ListenerStoppedCompletionDrain) that runs only when a ring is quarantined. The
+\* ring's owner takes it, at the end of DrainKernelOperations and before its thread
+\* ends, because materializing completions enters the ring, which a SINGLE_ISSUER
+\* ring allows only its owner. A quarantined ring is then kept, not closed: the
+\* closing step only stands for the end of all consumption.
+\* Normal disposal instead drains on the owner thread until the
 \* operation ledger is zero (DrainKernelOperations), which consumes every
 \* accepted-fd completion including ones posted after any snapshot; that
 \* protocol and its memory-safety argument are modeled in Teardown.tla. This
@@ -2835,7 +2680,7 @@ DisposeDrainBeforeRingClose ==
                     loopPhase, stopping, ringFailed, unbindStarted,
                     disposeStarted, unbindTimeoutElapsed, ringDisposed,
                     availableConnFds, availableRecvTokens, availableSendTokens,
-                    acceptChannelDrops, FileVars, disposeOverflowBacklog,
+                    parkedAccepts, FileVars, disposeOverflowBacklog,
                     disposeOverflowPreDrainEnterCount, dispatchLastKind,
                     dispatchLastMatched, dispatchLastApplied >>
 
@@ -2843,6 +2688,8 @@ DisposeCloseRing ==
     /\ disposeStarted
     /\ loopPhase = "stopped"
     /\ ~ringDisposed
+    /\ acceptChannel = << >>
+    /\ parkedAccepts = << >>
     /\ (~FixDisposeAcceptedCqeLeak \/ disposeDrainCompleted)
     /\ ringDisposed' = TRUE
     /\ freeSlots' = InitFreeSlots
@@ -2907,17 +2754,19 @@ DisposeCloseRing ==
                     acceptRetryTimerArmed, loopPhase, stopping, ringFailed,
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
                     availableConnFds, availableRecvTokens, availableSendTokens,
-                    acceptChannelDrops, nextFileSlot, disposeDrainCompleted,
+                    parkedAccepts, nextFileSlot, disposeDrainCompleted,
                     dispatchLastKind, dispatchLastMatched, dispatchLastApplied >>
 
 SchedulerStep ==
     /\ (\/ LoopDrainScheduler
         \/ LoopMaybeFinishSend
-        \/ LoopQueueUnbindClose
+        \/ LoopForceClose
+        \/ LoopFlushParked
+        \/ LoopDiscardParked
         \/ LoopSubmitStaged
         \/ LoopDrainCloseHead
         \/ LoopDrainRecvResubmitHead
-        \/ LoopTryFinalizeClosing
+        \/ LoopTryFinalize
         \/ LoopRunSendReady
         \/ LoopTopToWait
         \/ LoopWaitDecision
@@ -2996,7 +2845,7 @@ SetupAcceptRetryParkReady ==
                     eventfdReadRetryRequired, stopping, ringFailed,
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
                     ringDisposed, availableRecvTokens, availableSendTokens,
-                    releasedConnFds, acceptChannelDrops, FileVars, BugVars >>
+                    releasedConnFds, parkedAccepts, FileVars, BugVars >>
 
 \* Atomic bounded-prefix abstraction for the final-dispose accepted-CQE leak.
 \* It summarizes KernelCompleteAcceptFd into an all-slots-free loop-idle state
@@ -3031,7 +2880,7 @@ SetupDisposeAcceptedCqeLeakReady ==
                     eventfdReadRetryRequired, loopPhase, stopping, ringFailed,
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
                     ringDisposed, availableRecvTokens, availableSendTokens,
-                    releasedConnFds, acceptChannelDrops, FileVars, BugVars >>
+                    releasedConnFds, parkedAccepts, FileVars, BugVars >>
 
 \* Atomic bounded-prefix abstraction for the NODROP-overflow teardown gap.
 \* It summarizes a post-stop boundary where one accepted-fd CQE is already
@@ -3076,7 +2925,7 @@ SetupDisposeAcceptedOverflowReady ==
                     eventfdReadRetryRequired, loopPhase, stopping, ringFailed,
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
                     ringDisposed, availableRecvTokens, availableSendTokens,
-                    releasedConnFds, acceptChannelDrops,
+                    releasedConnFds, parkedAccepts,
                     fileSlotOwner, nextFileSlot, freeFileSlots,
                     disposeDrainCompleted, dispatchLastKind,
                     dispatchLastMatched, dispatchLastApplied >>
@@ -3173,7 +3022,7 @@ SetupRetryPassParkReady ==
            /\ availableSendTokens' = availableSendTokens
     /\ UNCHANGED << useMultishotAccept, stopping, ringFailed, unbindStarted,
                     disposeStarted, unbindTimeoutElapsed, ringDisposed,
-                    releasedConnFds, acceptChannelDrops, fileSlotOwner,
+                    releasedConnFds, parkedAccepts, fileSlotOwner,
                     nextFileSlot, freeFileSlots, BugVars >>
 
 \* SetupAcceptedRecvAwaitingAcceptRetry refines the bounded source prefix
@@ -3279,7 +3128,7 @@ SetupAcceptedRecvAwaitingAcceptRetry ==
                     acceptRetryTimerArmed, eventfdReadRetryRequired, stopping,
                     ringFailed, unbindStarted, disposeStarted,
                     unbindTimeoutElapsed, ringDisposed, availableRecvTokens,
-                    availableSendTokens, releasedConnFds, acceptChannelDrops,
+                    availableSendTokens, releasedConnFds, parkedAccepts,
                     BugVars >>
 
 SetupReceiveRearmPending ==
@@ -3360,7 +3209,7 @@ SetupReceiveRearmPending ==
                     acceptRetryTimerArmed, eventfdReadRetryRequired, stopping,
                     ringFailed, unbindStarted, disposeStarted,
                     unbindTimeoutElapsed, ringDisposed, releasedConnFds,
-                    acceptChannelDrops, fileSlotOwner, nextFileSlot,
+                    parkedAccepts, fileSlotOwner, nextFileSlot,
                     freeFileSlots, BugVars >>
 
 SetupReceiveRetryPassReady ==
@@ -3439,7 +3288,7 @@ SetupReceiveRetryPassReady ==
                     acceptRetryTimerArmed, eventfdReadRetryRequired, stopping,
                     ringFailed, unbindStarted, disposeStarted,
                     unbindTimeoutElapsed, ringDisposed, releasedConnFds,
-                    acceptChannelDrops, fileSlotOwner, nextFileSlot,
+                    parkedAccepts, fileSlotOwner, nextFileSlot,
                     freeFileSlots, BugVars >>
 
 SetupCancelRetryPassReady ==
@@ -3520,7 +3369,7 @@ SetupCancelRetryPassReady ==
                     acceptRetryTimerArmed, eventfdReadRetryRequired, stopping,
                     ringFailed, unbindStarted, disposeStarted,
                     unbindTimeoutElapsed, ringDisposed, releasedConnFds,
-                    acceptChannelDrops, fileSlotOwner, nextFileSlot,
+                    parkedAccepts, fileSlotOwner, nextFileSlot,
                     freeFileSlots, BugVars >>
 
 SetupRecvCancelReady ==
@@ -3601,7 +3450,7 @@ SetupRecvCancelReady ==
                     useMultishotAccept, acceptRetryTimerArmed,
                     eventfdReadRetryRequired, stopping, ringFailed,
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
-                    ringDisposed, releasedConnFds, acceptChannelDrops,
+                    ringDisposed, releasedConnFds, parkedAccepts,
                     fileSlotOwner, nextFileSlot, freeFileSlots, BugVars >>
 
 \* Shared one-slot witness for a live, generation+epoch-matching armed recv
@@ -3684,7 +3533,7 @@ SetupMatchingCancelRetryReady(nextLoopPhase, nextRecvRetryPassActive) ==
                     useMultishotAccept, acceptRetryTimerArmed,
                     eventfdReadRetryRequired, stopping, ringFailed,
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
-                    ringDisposed, releasedConnFds, acceptChannelDrops,
+                    ringDisposed, releasedConnFds, parkedAccepts,
                     fileSlotOwner, nextFileSlot, freeFileSlots, BugVars >>
 
 SetupAfterRetryCancelReady ==
@@ -3694,8 +3543,8 @@ SetupCancelRetryPassGateReady ==
     SetupMatchingCancelRetryReady("process", FALSE)
 
 \* Atomic bounded-prefix abstraction for the close/reuse-focused configs. This
-\* summarizes a reachable accept -> recv-arm -> app-close-ready prefix into one
-\* step so the bounded witness can spend its state budget on the release/reuse
+\* summarizes a reachable accept -> recv-arm -> pause -> dispose or abort prefix
+\* into one step so the bounded witness can spend its state budget on the release/reuse
 \* behavior instead of rediscovering the setup from BaseInit.
 SetupCloseReuseReady ==
     /\ ScenarioStaleClose \/ ScenarioStructuralSafety \/ ScenarioLifecycleFocused
@@ -3713,7 +3562,7 @@ SetupCloseReuseReady ==
     /\ eventfdReadArmed = "armed"
     /\ sqAvail = 1
     /\ availableConnFds # {}
-    /\ \E tok \in availableRecvTokens, fd \in availableConnFds :
+    /\ \E tok \in availableRecvTokens, fd \in availableConnFds, disposed \in BOOLEAN :
         LET s == LastOf(freeSlots)
             gen == slotGen[s] + 1
             allocFromFree == Len(freeFileSlots) > 0
@@ -3734,7 +3583,7 @@ SetupCloseReuseReady ==
            /\ slotAccepted' = [slotAccepted EXCEPT ![s] = TRUE]
            /\ slotFd' = [slotFd EXCEPT ![s] = fd]
            /\ slotFile' = [slotFile EXCEPT ![s] = fileSlot]
-           /\ outputCompleted' = [outputCompleted EXCEPT ![s] = FALSE]
+           /\ outputCompleted' = [outputCompleted EXCEPT ![s] = disposed]
            /\ sendLoopCompleted' = [sendLoopCompleted EXCEPT ![s] = FALSE]
            /\ recvEpoch' = [recvEpoch EXCEPT ![s] = 1]
            /\ recvArmed' = [recvArmed EXCEPT ![s] = "armed"]
@@ -3757,8 +3606,8 @@ SetupCloseReuseReady ==
            /\ cancelInFlight' = [cancelInFlight EXCEPT ![s] = "none"]
            /\ cancelTargetEpoch' = [cancelTargetEpoch EXCEPT ![s] = 0]
            /\ cancelFd' = [cancelFd EXCEPT ![s] = NoFd]
-           /\ appCloseIssued' = [appCloseIssued EXCEPT ![s] = FALSE]
-           /\ abortIssued' = [abortIssued EXCEPT ![s] = FALSE]
+           /\ appCloseIssued' = [appCloseIssued EXCEPT ![s] = disposed]
+           /\ abortIssued' = [abortIssued EXCEPT ![s] = ~disposed]
            /\ transportAborted' = [transportAborted EXCEPT ![s] = FALSE]
            /\ socketShutdown' = [socketShutdown EXCEPT ![s] = FALSE]
            /\ socketClosed' = [socketClosed EXCEPT ![s] = FALSE]
@@ -3772,7 +3621,7 @@ SetupCloseReuseReady ==
            /\ cancelRetryOriginGen' = [cancelRetryOriginGen EXCEPT ![s] = gen]
            /\ cancelRetryOriginEpoch' = [cancelRetryOriginEpoch EXCEPT ![s] = 1]
            /\ sendRetrySet' = {}
-           /\ closeRequestQueue' = << CloseReq(s, gen, "app") >>
+           /\ closeRequestQueue' = IF disposed THEN << >> ELSE << ConnRef(s, gen) >>
            /\ acceptArmed' = "none"
            /\ acceptArmedMultishot' = FALSE
            /\ eventfdReadArmed' = eventfdReadArmed
@@ -3799,7 +3648,7 @@ SetupCloseReuseReady ==
                     acceptRetryTimerArmed, eventfdReadRetryRequired, stopping,
                     ringFailed, unbindStarted, disposeStarted,
                     unbindTimeoutElapsed, ringDisposed, releasedConnFds,
-                    acceptChannelDrops, BugVars >>
+                    parkedAccepts, BugVars >>
 
 \* Atomic bounded-prefix abstraction for Bug 4's focused send-retry
 \* wake-on-request regression. It summarizes a reachable pre-request state with
@@ -3890,7 +3739,7 @@ SetupSendRetryRequestReady ==
            /\ availableSendTokens' = availableSendTokens \ {tok}
     /\ UNCHANGED << useMultishotAccept, ringFailed, stopping,
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
-                    ringDisposed, releasedConnFds, acceptChannelDrops,
+                    ringDisposed, releasedConnFds, parkedAccepts,
                     fileSlotOwner, nextFileSlot, freeFileSlots, BugVars >>
 
 \* Atomic bounded-prefix abstraction for the focused eventfd rearm/park
@@ -3980,7 +3829,7 @@ SetupEventFdWakeReady ==
            /\ availableSendTokens' = availableSendTokens
     /\ UNCHANGED << useMultishotAccept, ringFailed, stopping,
                     unbindStarted, disposeStarted, unbindTimeoutElapsed,
-                    ringDisposed, releasedConnFds, acceptChannelDrops,
+                    ringDisposed, releasedConnFds, parkedAccepts,
                     fileSlotOwner, nextFileSlot, freeFileSlots, BugVars >>
 
 CancelRetryFocusedKernelAny ==
@@ -4049,18 +3898,22 @@ CancelRetryPassGateStep ==
     /\ OverflowVarsUnchanged
 
 RecvFocusedKernelAny ==
+    \/ KernelCompleteRecvData
     \/ KernelCompleteRecvEnobufs
-    \/ KernelCompleteRecvTerminal
+    \/ PeerEndsReceive
     \/ KernelCompleteRecvCanceled
     \/ KernelCompleteCancelControl
 
 RecvFocusedSchedulerStep ==
     \/ LoopTopToWait
     \/ LoopWaitDecision
+    \/ LoopUnpark
+    \/ LoopDrainRecvResubmitHead
     \/ ProcessRecvCqe
     \/ ProcessCancelCqe
     \/ ProcessToAfter
     \/ AfterRetryRecvOne
+    \/ AfterRetryCancelOne
     \/ LoopSubmitStaged
     \/ AfterResumeSend
 
@@ -4070,25 +3923,35 @@ RecvFocusedStep ==
         \/ SetupAfterRetryCancelReady
         \/ KernelMakesSqSpace
         \/ RecvFocusedKernelAny
+        \/ AppDrainFlushSuccess
+        \/ AppDrainFlushClose
         \/ FireRecvRetryTimer
         \/ RecvFocusedSchedulerStep)
     /\ OverflowVarsUnchanged
 
+\* In the stale-close scenario the next client connects only after the slot was
+\* released, so that the only slot it can get is a reused one.
 CloseReuseFocusedKernelAny ==
     \/ KernelCompleteRecvData
     \/ KernelCompleteRecvTerminal
-    \/ KernelCompleteAcceptFd
+    \/ KernelCompleteRecvCanceled
+    \/ KernelCompleteCancelControl
+    \/ (ScenarioStaleClose => AllSlotsFree) /\ KernelCompleteAcceptFd
 
 CloseReuseSchedulerStep ==
     \/ LoopMaybeFinishSend
     \/ LoopDrainCloseHead
-    \/ LoopTryFinalizeClosing
+    \/ LoopDrainRecvResubmitHead
+    \/ LoopTryFinalize
     \/ LoopTopToWait
     \/ LoopWaitDecision
     \/ LoopUnpark
     \/ ProcessRecvCqe
+    \/ ProcessCancelCqe
     \/ ProcessAcceptCqe
     \/ ProcessToAfter
+    \/ AfterRetryRecvOne
+    \/ AfterRetryCancelOne
     \/ AfterRetryAccept
     \/ LoopSubmitStaged
     \/ AfterResumeSend
@@ -4109,6 +3972,8 @@ CloseReuseFocusedStep ==
 
 LifecycleFocusedBodyStep ==
     \/ RequestDisposeTransport
+    \/ DisposeDiscardUndelivered
+    \/ PeerEndsReceive
     \/ KernelMakesSqSpace
     \/ CloseReuseFocusedKernelAny
     \/ TimerFireAny
@@ -4209,7 +4074,7 @@ DisposeOverflowConsumeCurrentRound ==
                     loopPhase, stopping, ringFailed, unbindStarted,
                     disposeStarted, unbindTimeoutElapsed, ringDisposed,
                     availableConnFds, availableRecvTokens, availableSendTokens,
-                    releasedConnFds, acceptChannelDrops,
+                    releasedConnFds, parkedAccepts,
                     fileSlotOwner, nextFileSlot, freeFileSlots,
                     disposeDrainCompleted, disposeOverflowTrackedFds,
                     dispatchLastKind, dispatchLastMatched,
@@ -4240,7 +4105,7 @@ DisposeOverflowDrainVisible ==
                     loopPhase, stopping, ringFailed, unbindStarted,
                     disposeStarted, unbindTimeoutElapsed, ringDisposed,
                     availableConnFds, availableRecvTokens, availableSendTokens,
-                    acceptChannelDrops, fileSlotOwner, nextFileSlot,
+                    parkedAccepts, fileSlotOwner, nextFileSlot,
                     freeFileSlots, disposeOverflowBacklog,
                     disposeOverflowTrackedFds,
                     disposeOverflowPreDrainEnterCount, dispatchLastKind,
@@ -4267,7 +4132,7 @@ DisposeOverflowMaterializeRound ==
                     loopPhase, stopping, ringFailed, unbindStarted,
                     disposeStarted, unbindTimeoutElapsed, ringDisposed,
                     availableConnFds, availableRecvTokens, availableSendTokens,
-                    releasedConnFds, acceptChannelDrops,
+                    releasedConnFds, parkedAccepts,
                     fileSlotOwner, nextFileSlot, freeFileSlots,
                     disposeDrainCompleted, disposeOverflowTrackedFds,
                     dispatchLastKind, dispatchLastMatched,
@@ -4298,7 +4163,7 @@ DisposeOverflowTerminateWithoutProgress ==
                     loopPhase, stopping, ringFailed, unbindStarted,
                     disposeStarted, unbindTimeoutElapsed, ringDisposed,
                     availableConnFds, availableRecvTokens, availableSendTokens,
-                    releasedConnFds, acceptChannelDrops, fileSlotOwner,
+                    releasedConnFds, parkedAccepts, fileSlotOwner,
                     nextFileSlot, freeFileSlots, cqQueue,
                     disposeOverflowBacklog, disposeOverflowTrackedFds,
                     dispatchLastKind,
@@ -4362,6 +4227,8 @@ ExternalAny ==
         \/ AppRequestAbort
         \/ RequestUnbind
         \/ RequestDisposeTransport
+        \/ DisposeDiscardUndelivered
+        \/ PeerEndsReceive
         \/ TriggerRingFailure)
     /\ OverflowVarsUnchanged
 
@@ -4431,7 +4298,7 @@ LiveSpec ==
     /\ WF_Vars((/\ SchedulerStep /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ LoopMaybeFinishSend /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ LoopDrainCloseHead /\ OverflowVarsUnchanged))
-    /\ WF_Vars((/\ LoopTryFinalizeClosing /\ OverflowVarsUnchanged))
+    /\ WF_Vars((/\ LoopTryFinalize /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ LoopSubmitStaged /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ AfterRetryRecvOne /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ AfterRetryCancelOne /\ OverflowVarsUnchanged))
@@ -4460,7 +4327,7 @@ CloseReuseFocusedLiveSpec ==
     /\ WF_Vars((/\ CloseReuseSchedulerStep /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ LoopMaybeFinishSend /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ LoopDrainCloseHead /\ OverflowVarsUnchanged))
-    /\ WF_Vars((/\ LoopTryFinalizeClosing /\ OverflowVarsUnchanged))
+    /\ WF_Vars((/\ LoopTryFinalize /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ AfterRetryAccept /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ LoopSubmitStaged /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ AfterResumeSend /\ OverflowVarsUnchanged))
@@ -4473,7 +4340,8 @@ LifecycleFocusedLiveSpec ==
     /\ WF_Vars((/\ SchedulerStep /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ LoopMaybeFinishSend /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ LoopDrainCloseHead /\ OverflowVarsUnchanged))
-    /\ WF_Vars((/\ LoopTryFinalizeClosing /\ OverflowVarsUnchanged))
+    /\ WF_Vars((/\ LoopTryFinalize /\ OverflowVarsUnchanged))
+    /\ WF_Vars((/\ DisposeDiscardUndelivered /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ LoopStop /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ DisposeDrainBeforeRingClose /\ OverflowVarsUnchanged))
     /\ WF_Vars((/\ DisposeCloseRing /\ OverflowVarsUnchanged))
@@ -4595,10 +4463,10 @@ TypeOK ==
     /\ cancelRetryOriginGen \in [Slots -> 0..MaxConnGen]
     /\ cancelRetryOriginEpoch \in [Slots -> 0..MaxRecvEpoch]
     /\ sendRetrySet \subseteq [slot : Slots, gen : 0..MaxConnGen]
-    /\ recvResubmitQueue \in Seq([slot : Slots, gen : 0..MaxConnGen])
-    /\ \A i \in 1..Len(recvResubmitQueue) : IsConnRef(recvResubmitQueue[i])
-    /\ closeRequestQueue \in Seq([slot : Slots, gen : 0..MaxConnGen, kind : CloseKinds])
-    /\ \A i \in 1..Len(closeRequestQueue) : IsCloseReq(closeRequestQueue[i])
+    /\ recvResubmitQueue \in Seq([slot : Slots, gen : 0..MaxConnGen, readerDone : BOOLEAN])
+    /\ \A i \in 1..Len(recvResubmitQueue) : IsResubmitReq(recvResubmitQueue[i])
+    /\ closeRequestQueue \in Seq([slot : Slots, gen : 0..MaxConnGen])
+    /\ \A i \in 1..Len(closeRequestQueue) : IsConnRef(closeRequestQueue[i])
     /\ acceptChannel \in Seq([slot : Slots, gen : 0..MaxConnGen])
     /\ \A i \in 1..Len(acceptChannel) : IsConnRef(acceptChannel[i])
     /\ schedulerQueue \subseteq Slots
@@ -4620,7 +4488,8 @@ TypeOK ==
     /\ availableRecvTokens \subseteq RecvTokenUniverse
     /\ availableSendTokens \subseteq SendTokenUniverse
     /\ releasedConnFds \subseteq ConnFdUniverse
-    /\ acceptChannelDrops \in Nat
+    /\ parkedAccepts \in Seq([slot : Slots, gen : 0..MaxConnGen])
+    /\ \A i \in 1..Len(parkedAccepts) : IsConnRef(parkedAccepts[i])
     /\ fileSlotOwner \in [AllFileSlots -> ({OwnerFree, OwnerListen, OwnerEvent} \cup [kind : {"conn"}, slot : Slots, gen : 0..MaxConnGen])]
     /\ \A f \in AllFileSlots : IsConnOwner(fileSlotOwner[f])
     /\ nextFileSlot \in 2..(SlotCount + 2)
@@ -4672,11 +4541,6 @@ ReleasedSlotsNoLiveHandles ==
 ReleasedSlotsNoCancelRetryReference ==
     \A s \in Slots : slotState[s] = "free" => s \notin recvCancelRetrySet
 
-LiveDeferredRef(slot, gen) ==
-    /\ slot \in Slots
-    /\ slotState[slot] # "free"
-    /\ slotGen[slot] = gen
-
 NoStaleDeferredReference ==
     /\ \A i \in 1..Len(recvResubmitQueue) : LiveDeferredRef(recvResubmitQueue[i].slot, recvResubmitQueue[i].gen)
     /\ \A ref \in sendRetrySet : LiveDeferredRef(ref.slot, ref.gen)
@@ -4685,14 +4549,39 @@ NoStaleDeferredReference ==
 GenerationSafeDispatch ==
     ~(dispatchLastKind # "none" /\ ~dispatchLastMatched /\ dispatchLastApplied)
 
+\* F1 (docs/LIFECYCLE.md): a slot is released only when nothing is outstanding, so
+\* a completion always finds its connection and the generation check in
+\* DispatchCompletion never has to reject one.
+CompletionsFindTheirConnection == dispatchLastMatched
+
+\* O1: only the application completes its output writer.
+OnlyApplicationCompletesOutput ==
+    \A s \in Slots : outputCompleted[s] => appCloseIssued[s] \/ slotState[s] = "free"
+
+\* The send loop applies the shutdown when it ends, so nothing has to shut a socket
+\* down later to get rid of a receive.
+EndedSendLoopHasShutDown ==
+    \A s \in Slots : slotState[s] # "free" /\ sendLoopCompleted[s] => socketShutdown[s]
+
+\* Why ProcessRecvRetry need not check for the end of receiving.
+EndedReceiveIsNotRetried ==
+    \A s \in Slots : slotState[s] = "ended" => s \notin recvRetrySet
+
 FixedFileSafety ==
     /\ \A s \in Slots : slotState[s] # "free" /\ slotFile[s] # NoFile => fileSlotOwner[slotFile[s]] = ConnOwner(s, slotGen[s])
     /\ \A s \in Slots : recvArmed[s] # "none" /\ recvFdRef[s] \in ConnFileSlots => fileSlotOwner[recvFdRef[s]] = ConnOwner(s, slotGen[s])
     /\ \A s \in Slots : sendInFlight[s] # "none" /\ sendOpFd[s] \in ConnFileSlots => fileSlotOwner[sendOpFd[s]] = ConnOwner(s, slotGen[s])
     /\ \A s \in Slots : cancelInFlight[s] # "none" /\ cancelFd[s] \in ConnFileSlots => fileSlotOwner[cancelFd[s]] = ConnOwner(s, slotGen[s])
 
+\* When receiving ends other than by a FIN behind everything else, data that is
+\* still queued is dropped: what was delivered is a prefix.
 RecvTokenOrder ==
-    \A s \in Slots : slotState[s] # "free" => recvDelivered[s] \o pendingRecv[s] = recvSeen[s]
+    \A s \in Slots :
+        /\ slotState[s] = "open" => recvDelivered[s] \o pendingRecv[s] = recvSeen[s]
+        /\ slotState[s] = "ended" =>
+            /\ pendingRecv[s] = << >>
+            /\ Len(recvDelivered[s]) <= Len(recvSeen[s])
+            /\ recvDelivered[s] = SubSeq(recvSeen[s], 1, Len(recvDelivered[s]))
 
 SendTokenOrder ==
     \A s \in Slots : slotState[s] # "free" =>
@@ -4792,9 +4681,6 @@ CancelRetryEventuallySafe ==
 EventuallyCancelRetryIssued ==
     <>(\E s \in Slots : cancelRetryOriginEpoch[s] # 0 /\ cancelInFlight[s] # "none")
 
-EventuallyStaleRecvDispatch ==
-    <>(dispatchLastKind = "recv" /\ ~dispatchLastMatched /\ ~dispatchLastApplied)
-
 EventuallyFixedFileConnection ==
     <>(\E s \in Slots : slotState[s] # "free" /\ slotFile[s] # NoFile)
 
@@ -4841,9 +4727,12 @@ EventFdWakeEventuallyDrains ==
         => <>(ringDisposed
             \/ (eventfdReadArmed = "armed" /\ ~eventfdReadRetryRequired)))
 
+\* From the moment a shutdown is recorded. A connection whose receiving ended for
+\* another reason stays until the application is done sending.
 CloseEventuallyReleasesSlot ==
     \A s \in Slots :
-        []((slotState[s] = "closing") => <>(slotState[s] = "free" \/ ringDisposed))
+        []((slotState[s] # "free" /\ (abortIssued[s] \/ appCloseIssued[s]))
+            => <>(slotState[s] = "free" \/ ringDisposed))
 
 \* Unbind only stops accepting. The IO loop keeps serving established connections until the transport
 \* is disposed (or the ring fails): Kestrel gracefully closes connections between UnbindAsync and

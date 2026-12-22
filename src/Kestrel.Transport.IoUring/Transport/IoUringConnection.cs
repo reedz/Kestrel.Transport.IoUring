@@ -625,6 +625,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     private int _endsOutstanding = 2;
     private int _closedSignaled;
     private int _finalized;
+    private int _abandoned;
     private int _disposed;
 
     /// <summary>
@@ -713,6 +714,10 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     /// </summary>
     internal void AbandonAfterFailedTeardown()
     {
+        // The ending loop and the disposing thread both get here.
+        if (Interlocked.Exchange(ref _abandoned, 1) != 0)
+            return;
+
         RecordShutdown(new ConnectionAbortedException("Transport is shutting down."));
         // First: the rest can run application code, which may wait for DisposeAsync.
         MarkFinalized();

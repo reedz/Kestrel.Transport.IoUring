@@ -7,7 +7,7 @@ EXTENDS Naturals, Sequences, FiniteSets
 \*     (TryGetSqe counts SQEs handed out; AdvanceCompletion counts completions
 \*      without IORING_CQE_F_MORE; OutstandingOperations is their difference)
 \*   - src/Kestrel.Transport.IoUring/Transport/IoUringConnectionListener.cs
-\*     (RunIoLoop finally / DisposeAsync -> DrainKernelOperations,
+\*     (RunIoLoop finally / DisposeCoreAsync -> DrainKernelOperations,
 \*      AbortRemainingConnections, SubmitTeardownCancels, DrainTeardownCompletions,
 \*      HandleAccept closing sockets accepted while stopping, Quarantine)
 \*
@@ -22,7 +22,10 @@ EXTENDS Naturals, Sequences, FiniteSets
 \*   - IORING_ASYNC_CANCEL_ANY|ALL (Linux 5.19+, BulkCancel) reaches every
 \*     request, including ones the listener does not name. Without it a request
 \*     nobody targets ("foreign") ends only by itself.
-\*   - Shutting a socket down completes the receive and send parked on it.
+\*   - The wire action of a shutdown, shutdown(2) or connect(AF_UNSPEC), completes
+\*     the receive and send parked on the socket. A receive submitted only after it
+\*     may need the cancel that ApplyShutdown issues as well; here both are the same
+\*     (EndedByShutdown).
 \*
 \* Abstractions: one request per kind, each submitted a bounded number of times;
 \* the CQ is a bounded FIFO; the deadline is an unfair action, so liveness is
@@ -49,11 +52,11 @@ Ops == {"accept", "eventfd", "recv", "send"} \cup (IF IncludeForeign THEN {"fore
 Multishot == {"accept", "recv"}
 \* Named by SubmitTeardownCancels' targeted cancels.
 Targeted == {"accept", "eventfd"}
-\* Completed by the socket shutdowns in AbortRemainingConnections.
+\* Completed by AbortRemainingConnections: the wire action, and for the receive a cancel.
 EndedByShutdown == {"recv", "send"}
 \* A request that cannot end unless something cancels it.
 NeverEndsAlone == {"foreign"}
-\* The send loop may flush one more send to a connection while the drain runs.
+\* A connection sends again and again while it is served.
 MaxSubmits(o) == IF o = "send" THEN 2 ELSE 1
 NoFd == "none"
 Phases == {"serving", "draining", "quiesced", "quarantined", "released"}
@@ -96,19 +99,21 @@ Init ==
 
 \* --- transport -------------------------------------------------------------
 
+\* Only while serving. The drain first applies a shutdown to every connection
+\* (AbortRemainingConnections), and from then on no send is staged (S1 in
+\* docs/LIFECYCLE.md); cancels are not requests of this model.
 Submit(o) ==
-    /\ \/ phase = "serving"
-       \/ phase = "draining" /\ o = "send"
+    /\ phase = "serving"
     /\ op[o] \in {"idle", "done"}
     /\ submits[o] < MaxSubmits(o)
     /\ op' = [op EXCEPT ![o] = "armed"]
-    \* A send started during the drain targets a socket that is already shut down.
-    /\ cancelled' = [cancelled EXCEPT ![o] = (phase = "draining")]
+    /\ cancelled' = [cancelled EXCEPT ![o] = FALSE]
     /\ submits' = [submits EXCEPT ![o] = @ + 1]
     /\ acquired' = acquired + 1
     /\ UNCHANGED << phase, cq, consumedFinal, postedFds, closedFds, deliveredFds, quiescedSeen >>
 
-\* Disposal starts: abort the connections, shut their sockets down and issue the cancels.
+\* Disposal starts: shut every connection down, whose wire action completes its
+\* receive and send, and issue the cancels.
 StartDrain ==
     /\ phase = "serving"
     /\ phase' = "draining"
@@ -151,7 +156,11 @@ ObserveQuiescence ==
     /\ UNCHANGED << op, cancelled, submits, cq, acquired, consumedFinal, postedFds,
                     closedFds, deliveredFds >>
 
-\* TeardownDrainTimeout passed first: quarantine, release nothing.
+\* TeardownDrainTimeout passed first: quarantine, release nothing. Before its loop
+\* exits, the ring's owner still closes the sockets of accepts that are already
+\* posted (ListenerStoppedCompletionDrain; the disposing thread may not enter a
+\* SINGLE_ISSUER ring for that). That bounded snapshot is modelled in Listener.tla;
+\* here a quarantined ring makes no claim about sockets (NoAcceptedFdLeak).
 DeadlineExpires ==
     /\ phase = "draining"
     /\ Ledger # 0
