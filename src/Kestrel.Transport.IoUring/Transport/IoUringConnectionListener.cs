@@ -51,6 +51,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     private readonly PipeScheduler _applicationScheduler;
     private readonly BatchingApplicationScheduler? _applicationBatches; // null with inline scheduling
     private ThrottledWarning _rejectionWarning = new(TimeSpan.FromSeconds(10));
+    private ThrottledWarning _acceptWarning = new(TimeSpan.FromSeconds(10));
 
     // Connections whose RECV failed due to SQ-full or whose RECV_CANCEL needs retry.
     private readonly ListenerRecvRetryState _recvRetryState = new();
@@ -370,7 +371,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 _bufferRing = new ProvidedBufferRing(
                     _ring.Fd, RECV_BUF_GROUP_ID,
                     _options.EffectiveBufferRingSize, _options.GetReceiveBufferSize(shared: true), _options.InitialReceiveBuffers,
-                    ReceiveBufferMemory.Shared);
+                    ReceiveBufferMemory.Shared, minimumBuffers: _options.BufferRingSize != 0 ? _options.BufferRingSize : 8);
             }
             catch (Exception ex)
             {
@@ -384,11 +385,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         }
         _receiveBufferSize = _options.GetReceiveBufferSize(shared: _bufferRing != null);
 
-        SubmitAccept();
-        SubmitEventFdRead();
-
-        // The requests prepared above are submitted by the IO loop thread, never from here: the kernel cancels a thread's
-        // requests when it exits, and this may be a ThreadPool thread. (A disabled ring, SINGLE_ISSUER, is also enabled there.)
         if (_options.EnableSingleIssuer &&
             (_ring.SetupFlags & IoUringConstants.IORING_SETUP_SINGLE_ISSUER) == 0)
         {
@@ -434,6 +430,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         if (newCount <= count)
             return false;
 
+        // First, so that returning a slot never allocates: a connection that ends must not fail to.
+        _freeSlots.EnsureCapacity(newCount);
         Array.Resize(ref _slotGenerations, newCount);
         // Last: disposal reads the slots of a loop that is stuck.
         var slots = new IoUringConnection?[newCount];
@@ -629,12 +627,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         }
     }
 
-    /// <summary>Enqueues a RECV resubmission request and wakes the IO loop.</summary>
-    private void RequestRecvResubmit(long connectionId, long generation)
-    {
+    /// <summary>Loop thread, which looks at the queue before it waits.</summary>
+    private void RequestRecvResubmit(long connectionId, long generation) =>
         _recvResubmitQueue.Enqueue((connectionId, generation));
-        WakeIoLoop();
-    }
 
     private void RequestShutdown(long connectionId, long generation)
     {
@@ -687,8 +682,11 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 _ring.EnableRings();
                 _ring.TakeOwnership();
                 // A host can allow setting a ring up and forbid entering it. While Bind waits, there is still a way back.
-                if (_ring.EnterForTeardown() is { Errno: not 0 } denied)
-                    throw new InvalidOperationException($"io_uring_enter failed with errno {denied.Errno}");
+                if (_ring.CheckEnter() is not 0 and var errno)
+                    throw new InvalidOperationException($"io_uring_enter failed with errno {errno}");
+                // Only now, or the ring would count as busy. And only here: the kernel cancels a thread's requests when it exits.
+                SubmitAccept();
+                SubmitEventFdRead();
                 _loopActivated.TrySetResult();
             }
             catch (Exception ex)
@@ -1246,17 +1244,15 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     {
         long now = Stopwatch.GetTimestamp();
         long notBefore = Volatile.Read(ref _recvRetryNotBeforeTimestamp);
-        if (now < notBefore)
-        {
+        bool early = now < notBefore;
+        if (early)
             RearmIfFiredEarly(ref _recvRetryTimerFired, _recvRetryTimer, notBefore, now);
-            return;
-        }
 
         // Re-arming more sockets than there are free provided buffers only produces another round of
         // ENOBUFS. All buffers are free right after the CQ drains, so half the ring bounds the number of
         // sockets that can complete before their buffers are recycled even if every one of them has data.
-        int maxArms = _bufferRing != null
-            ? Math.Max(1, _bufferRing.Count / 2)
+        int maxArms = early ? 0 // cancels only
+            : _bufferRing != null ? Math.Max(1, _bufferRing.Count / 2)
             : int.MaxValue;
         _recvRetryState.RetryFailedRecvs(_connectionSlots, _bufferRing, RECV_BUF_GROUP_ID, maxArms);
     }
@@ -1616,6 +1612,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             else if (cqe.UserData == IoUringConstants.ACCEPT_CANCEL_USER_DATA)
             {
                 _acceptCancelInFlight = false;
+                TryCompleteAcceptStop();
+                ResumeAcceptIfIdle();
             }
             else
             {
@@ -1675,8 +1673,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             }
             else
             {
-                if (!_cts.IsCancellationRequested)
-                    _logger.LogWarning("Accept failed with errno {Errno}", errno);
+                if (!_cts.IsCancellationRequested && _acceptWarning.ShouldLog(out long suppressed))
+                    _logger.LogWarning("Accept failed with errno {Errno} ({Suppressed} more failures since the last warning).", errno, suppressed);
                 if (errno is not IoUringConstants.EAGAIN and
                     not IoUringConstants.EINTR and
                     not IoUringConstants.ECONNABORTED)
@@ -1743,14 +1741,15 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     private int _handedOverCount;
     private int _handOverClosed;
 
-    // A ring that does not get around to them must not collect connections the others could serve.
-    private const int MaxHandedOver = 32;
+    // A ring that does not get around to them must not collect connections the others could serve, nor most of MaxConnections.
+    private int _maxHandedOver = 32;
 
     /// <summary>Any thread, once: from now on accepted connections are distributed evenly over <paramref name="rings"/>.</summary>
     internal void JoinRings(IoUringConnectionListener[] rings, int index)
     {
         _ringIndex = index;
         _ringLoads = new int[rings.Length];
+        _maxHandedOver = Math.Clamp(_maxConnections / (2 * rings.Length), 1, 32);
         Volatile.Write(ref _rings, rings);
     }
 
@@ -1764,7 +1763,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         !_stopping &&
         Volatile.Read(ref _acceptPausedSignal) == 0 &&
         Volatile.Read(ref _handOverClosed) == 0 &&
-        Volatile.Read(ref _handedOverCount) < MaxHandedOver;
+        Volatile.Read(ref _handedOverCount) < _maxHandedOver;
 
     /// <summary>Gives an accepted connection to another ring if that one should serve it.</summary>
     private bool TryHandOver(int socketFd)
@@ -1784,7 +1783,12 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         if (!CanTakeOver)
             return false;
 
-        Interlocked.Increment(ref _handedOverCount);
+        if (Interlocked.Increment(ref _handedOverCount) > _maxHandedOver)
+        {
+            Interlocked.Decrement(ref _handedOverCount);
+            return false;
+        }
+
         try
         {
             _handedOver.Enqueue(socketFd);
@@ -1810,7 +1814,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     /// </summary>
     private void AcceptHandedOver()
     {
-        for (int i = 0; i < MaxHandedOver && _handedOver.TryDequeue(out int socketFd); i++)
+        for (int i = 0; i < _maxHandedOver && _handedOver.TryDequeue(out int socketFd); i++)
         {
             Interlocked.Decrement(ref _handedOverCount);
             AcceptConnection(socketFd);
@@ -1854,8 +1858,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 throw new InvalidOperationException("There is no free connection slot.");
             slot = _freeSlots.Pop();
 
-            // Nobody is there any more if the client reset the connection while it waited to be accepted.
-            IPEndPoint remoteEndPoint = Libc.GetPeerEndPoint(socketFd) ?? throw IoUringConnection.ToException(IoUringConstants.ENOTCONN);
+            // Usually ENOTCONN: the client reset the connection while it waited to be accepted.
+            IPEndPoint remoteEndPoint = Libc.GetPeerEndPoint(socketFd) ??
+                throw IoUringConnection.ToException(Marshal.GetLastPInvokeError());
             if (_ring.HasRegisteredFiles)
                 fileIndex = _ring.RegisterFd(socketFd);
             var created = new IoUringConnection(
@@ -1900,8 +1905,10 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 _admission.Release();
             }
 
-            // A peer that is gone already (ECONNRESET, ENOTCONN) is routine; anything else is worth knowing about.
-            _logger.Log(ex is SocketException or ConnectionResetException or ConnectionAbortedException ? LogLevel.Debug : LogLevel.Error, ex, "Setting up an accepted connection failed.");
+            // A peer that is gone already is routine; anything else is worth knowing about.
+            bool routine = ex is ConnectionResetException or ConnectionAbortedException or
+                SocketException { SocketErrorCode: SocketError.NotConnected or SocketError.ConnectionReset };
+            _logger.Log(routine ? LogLevel.Debug : LogLevel.Error, ex, "Setting up an accepted connection failed.");
         }
     }
 
@@ -1915,13 +1922,13 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     }
 
     /// <summary>
-    /// Waits in the kernel, unless something is due that no completion announces: queued work, handed-over connections, a pass that
-    /// failed before its end, an eventfd read that could not be armed, an accept retry, or receive work that found the submission
-    /// queue full.
+    /// Waits in the kernel, unless something is due that no completion announces: queued work, handed-over connections, receives to
+    /// resume, a pass that failed before its end, an eventfd read that could not be armed, an accept retry, or receive work that found
+    /// the submission queue full.
     /// </summary>
     private void WaitForCompletions()
     {
-        bool workLeft = !_pipeScheduler!.TryPark() || !_handedOver.IsEmpty || _passUnfinished;
+        bool workLeft = !_pipeScheduler!.TryPark() || !_handedOver.IsEmpty || !_recvResubmitQueue.IsEmpty || _passUnfinished;
         long now = Stopwatch.GetTimestamp();
         bool acceptRetryDueNow = ListenerAcceptRetryState.IsDueNow(
             _acceptRetryRequired,
@@ -1930,9 +1937,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             _cts.IsCancellationRequested,
             now,
             Volatile.Read(ref _acceptRetryNotBeforeTimestamp));
+        bool receivesDueNow = now >= Volatile.Read(ref _recvRetryNotBeforeTimestamp);
         bool recvRetryPassDueNow =
-            _recvRetryState.HasPendingRetryPassWork &&
-            now >= Volatile.Read(ref _recvRetryNotBeforeTimestamp);
+            _recvRetryState.HasPendingRetryPassWork && (receivesDueNow || _recvRetryState.HasRecvCancelRetries);
         if (!recvRetryPassDueNow)
             _recvRetryState.ClearBlockedOnSq();
         _ring.SubmitAndWait(
@@ -1941,7 +1948,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 _eventFdReadState.RetryPendingWithoutReadInFlight,
                 acceptRetryDueNow,
                 recvRetryPassDueNow &&
-                    (_recvRetryState.BlockedOnSq || _recvRetryState.BudgetLimited)));
+                    (_recvRetryState.BlockedOnSq || receivesDueNow && _recvRetryState.BudgetLimited)));
         _pipeScheduler.Unpark();
     }
 
@@ -2246,8 +2253,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         }
         else
         {
-            // Only the loop submits, so the kernel has seen no request. What Bind prepared must never be submitted: it names
-            // descriptors that are closed by now.
+            // Only the loop submits, so the kernel has seen no request.
             _cts.Cancel();
             _connectionsDrained.TrySetResult();
             Volatile.Write(ref _teardownOutcome, (int)TeardownOutcome.Quiesced);
@@ -2344,13 +2350,15 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         // Continuations the loop had taken out of their pipes, but not handed over yet.
         _applicationBatches?.DetachLoop();
         // Array element reads are safe while the owner runs, and this only wakes the application's own waits.
-        foreach (var conn in _connectionSlots)
+        foreach (var conn in Volatile.Read(ref _connectionSlots))
             conn?.AbandonWhileLoopIsWedged();
 
         // The loop cannot serve anyone: stop the kernel from accepting (a multishot accept keeps taking connections)
         // and refuse new clients. Shutdown goes through the socket's reference-counted handle, so it is safe beside
         // the owner; the socket itself stays the owner's to release. (A lent socket is stopped by its lender.)
         StopListening();
+        // That is as far as unbinding gets. Whoever waits for it would keep the other rings of a multi-ring listener as well.
+        _acceptStopped.TrySetResult();
 
         RunDisposeCleanupStep("accept retry timer dispose", _acceptRetryTimer.Dispose);
         RunDisposeCleanupStep("recv retry timer dispose", _recvRetryTimer.Dispose);

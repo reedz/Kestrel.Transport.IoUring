@@ -157,6 +157,37 @@ public class RingEnterBudgetTests
         submitted.Should().Be(0);
     }
 
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(IoUringConstants.IORING_SETUP_SINGLE_ISSUER | IoUringConstants.IORING_SETUP_DEFER_TASKRUN)]
+    public unsafe void Submit_AlsoFetchesCompletionsTheFullQueueHadNoRoomFor(uint flags)
+    {
+        if (!Ring.IsSupported) return;
+
+        // A loop that always has something to do never waits, and nothing else would make the kernel hand them over.
+        using var ring = new Ring(2, flags);
+        const int Requests = 10;
+        for (int i = 0; i < Requests; i += 2)
+        {
+            StageNops(ring, 2);
+            ring.Submit();
+        }
+
+        int completed = 0;
+        for (int pass = 0; pass < Requests; pass++)
+        {
+            while (ring.TryPeekCompletion(out _))
+            {
+                ring.AdvanceCompletion();
+                completed++;
+            }
+            ring.Submit();
+        }
+
+        completed.Should().Be(Requests);
+        ring.OutstandingOperations.Should().Be(0);
+    }
+
     [Fact]
     public Task Submit_WithAPollThread_EntersTheKernelOnlyToWakeIt()
         => RunWithTimeout(Submit_WithAPollThread_EntersTheKernelOnlyToWakeItCore);
@@ -711,7 +742,7 @@ public class RingEnterBudgetTests
         return ring;
     }
 
-    private static unsafe void StageNops(Ring ring, int count)
+    internal static unsafe void StageNops(Ring ring, int count)
     {
         lock (ring.SubmitLock)
         {

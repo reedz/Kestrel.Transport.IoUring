@@ -18,7 +18,7 @@ public class BufferExhaustionTests(ITestOutputHelper output)
     [Fact]
     public async Task MoreBusyConnectionsThanBuffers_AddsBuffers()
     {
-        if (!Ring.IsSupported || TestTransport.SingleShotLane) return;
+        if (!Ring.IsSupported || !TestTransport.HasSharedReceiveBuffers) return;
 
         const int Connections = 700;
         using var hold = new ManualResetEventSlim(true);
@@ -75,7 +75,7 @@ public class BufferExhaustionTests(ITestOutputHelper output)
     [Fact]
     public async Task PausedConnections_DoNotAddToTheWaitingData_OnceMuchOfTheLimitIsUsed()
     {
-        if (!Ring.IsSupported || TestTransport.SingleShotLane) return;
+        if (!Ring.IsSupported || !TestTransport.HasSharedReceiveBuffers) return;
 
         const int Limit = 1024 * 1024, Others = Limit / 2 + 1, Length = 2 * 1024 * 1024;
         var budget = new Transport.ReceiveBudget(Limit);
@@ -109,9 +109,71 @@ public class BufferExhaustionTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Connection_ReceivesOneBufferAtATimeOrMany_AsTheLimitAllows_WithoutLosingAByte()
+    {
+        if (!Ring.IsSupported || !TestTransport.HasSharedReceiveBuffers) return;
+
+        const int Limit = 64 * 1024 * 1024, Others = Limit / 2 + 1, Length = 16 * 1024 * 1024;
+        var budget = new Transport.ReceiveBudget(Limit);
+        var options = new Transport.IoUringTransportOptions { ThreadCount = 1, ReceiveBudget = budget, MaxReadBufferSize = 64 * 1024 };
+        var listener = new Transport.IoUringConnectionListener(
+            new IPEndPoint(IPAddress.Loopback, 0),
+            new Ring((uint)options.EffectiveRingSize, options.SetupFlags),
+            options,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        listener.Bind(options.ListenBacklog);
+        listener.UsesBufferRing.Should().BeTrue();
+        Socket client = await ConnectAsync((IPEndPoint)listener.EndPoint);
+        try
+        {
+            var server = (await listener.AcceptAsync().AsTask().WaitAsync(Short))!;
+            var content = new byte[Length];
+            new Random(1).NextBytes(content);
+            Task sending = Task.Run(async () =>
+            {
+                for (int sent = 0; sent < Length;)
+                    sent += await client.SendAsync(content.AsMemory(sent), SocketFlags.None);
+                client.Shutdown(SocketShutdown.Send);
+            });
+
+            bool scarce = false;
+            int received = 0, reads = 0;
+            while (true)
+            {
+                var result = await server.Transport.Input.ReadAsync().AsTask().WaitAsync(Short);
+                foreach (ReadOnlyMemory<byte> segment in result.Buffer)
+                {
+                    segment.Span.SequenceEqual(content.AsSpan(received, segment.Length)).Should().BeTrue();
+                    received += segment.Length;
+                }
+                server.Transport.Input.AdvanceTo(result.Buffer.End);
+                if (result.IsCompleted)
+                    break;
+                if (++reads % 7 == 0)
+                {
+                    if (scarce) budget.Release(Others);
+                    else budget.TryReserve(Others).Should().BeTrue();
+                    scarce = !scarce;
+                }
+            }
+
+            received.Should().Be(Length);
+            reads.Should().BeGreaterThan(50);
+            await sending.WaitAsync(Short);
+            await server.DisposeAsync().AsTask().WaitAsync(Short);
+            budget.Used.Should().Be(scarce ? Others : 0);
+        }
+        finally
+        {
+            client.Dispose();
+            await listener.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+        }
+    }
+
+    [Fact]
     public async Task PassThatFailsAtItsLastCompletion_StillRepeatsTheReceivesThatFoundNoBuffer()
     {
-        if (!Ring.IsSupported || TestTransport.SingleShotLane) return;
+        if (!Ring.IsSupported || !TestTransport.HasSharedReceiveBuffers) return;
 
         const int PassBatch = 32; // after so many completions the loop runs queued work, which can fail
         using var hold = new ManualResetEventSlim(true);

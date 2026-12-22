@@ -57,8 +57,8 @@ probe showed it; otherwise it was established by independent source reviews.
   available to the process. SocketTransport has no such limit because it reads only when there is room.
 * **Kernels older than 6.0** use single-shot receive by design (5.10-5.19), and kernels older than 5.10 or rings that
   do not implement the transport's opcodes (checked with `IORING_REGISTER_PROBE`) use SocketTransport. CI runs the
-  whole suite on the single-shot path (`TEST_IOURING_SINGLESHOT=1`) but on a current kernel; no 5.x kernel has been
-  tested. The version floor is a heuristic (it exists because the non-blocking eventfd `READ` used for wake-ups does
+  whole suite on the single-shot path (`TEST_IOURING_SINGLESHOT=1`), on a current kernel. The suite also passed in virtual machines
+  with Linux 5.15, 6.1, 6.6, 6.12 and 6.14, before the release and by hand. The version floor is a heuristic (it exists because the non-blocking eventfd `READ` used for wake-ups does
   not wait correctly on 5.6-5.7); the probe is the real check.
 * **Retry passes run after each completion pass** (NEW-10b): receive, cancel and send retries wait for the current
   pass, which handles at most one completion queue's worth of completions before the loop submits and retries.
@@ -78,7 +78,7 @@ probe showed it; otherwise it was established by independent source reviews.
 * `Teardown.tla` models the drain with one request per kind and a bounded completion queue; `Listener.tla` models
   the bounded snapshot drain that now runs only for a quarantined ring.
 * Listening sockets are outside the models (`MultiListener.tla` header item 2). The shared-socket rule (a ring never
-  shuts down or closes the socket it was lent; the multi-ring listener stops it after every ring has unbound, and on
+  shuts down or closes the socket it was lent; the multi-ring listener stops it, if it created it, after every ring has unbound, and on
   disposal) is covered by `MultiRingPortSharingTests` only.
 
 ## Performance

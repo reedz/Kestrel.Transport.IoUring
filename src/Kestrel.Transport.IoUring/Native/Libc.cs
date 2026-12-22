@@ -44,13 +44,13 @@ internal static partial class Libc
         return setsockopt(socketFd, IoUringConstants.SOL_SOCKET, IoUringConstants.SO_LINGER, (nint)linger, 8);
     }
 
-    [LibraryImport("libc")]
+    [LibraryImport("libc", SetLastError = true)]
     private static unsafe partial int getpeername(int sockfd, byte* addr, uint* addrlen);
 
     [LibraryImport("libc")]
     private static unsafe partial int getsockname(int sockfd, byte* addr, uint* addrlen);
 
-    /// <summary>The address of a TCP socket's peer, or null if it is not connected any more.</summary>
+    /// <summary>The address of a TCP socket's peer, or null and the last error, for example if it is not connected any more.</summary>
     internal static unsafe IPEndPoint? GetPeerEndPoint(int socketFd)
     {
         byte* address = stackalloc byte[MaxAddressSize];

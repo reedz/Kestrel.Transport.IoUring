@@ -100,6 +100,18 @@ public class ReceiveBackpressureTests
     }
 
     [Fact]
+    public void DataThatArrivedTogether_PausesAtASmallLimit_AlsoIfSomeIsWaitingAlready()
+    {
+        if (!Ring.IsSupported) return;
+        using var ring = new Ring(64);
+        var connection = CreateConnection(ring, maxReadBufferSize: 2 * ReceiveBufferSize);
+        var chunk = new byte[ReceiveBufferSize];
+
+        connection.OnReceived(chunk).Should().Be(IoUringConnection.RecvOutcome.Continue);
+        connection.OnReceived(chunk, moreFollows: true).Should().Be(IoUringConnection.RecvOutcome.Deferred);
+    }
+
+    [Fact]
     public void CompletionsPostedBeforeTheCancelTakesEffect_AreQueuedNotAborted()
     {
         if (!Ring.IsSupported) return;
@@ -144,6 +156,38 @@ public class ReceiveBackpressureTests
                 outcome = connection.OnReceived(chunk);
 
             outcome.Should().Be(IoUringConnection.RecvOutcome.Shutdown);
+        }
+        finally
+        {
+            connection.ForceCleanupAfterRingClosed();
+        }
+    }
+
+    [Fact]
+    public async Task AbortWhileTheFullSubmissionQueueIsEmptied_PreventsTheSendThatWaitsForRoom()
+    {
+        if (!Ring.IsSupported) return;
+        IoUringConnection? connection = null;
+        int enters = 0;
+        using var ring = new Ring(2, 0, (fd, toSubmit, minComplete, flags) =>
+        {
+            enters++;
+            int submitted = Native.IoUringNative.IoUringEnter(fd, toSubmit, minComplete, flags);
+            connection!.Abort(new ConnectionAbortedException("test"));
+            return Ring.EnterInvocationResult.Success(submitted);
+        });
+        var scheduler = new IoUringPipeScheduler(static () => { });
+        connection = CreateConnection(ring, scheduler: scheduler);
+        try
+        {
+            connection.StartSendLoop();
+            RingEnterBudgetTests.StageNops(ring, 2);
+            await connection.Transport.Output.WriteAsync(new byte[10]);
+
+            scheduler.DrainWorkItems();
+
+            enters.Should().Be(1);
+            connection.HasSendInFlight.Should().BeFalse();
         }
         finally
         {

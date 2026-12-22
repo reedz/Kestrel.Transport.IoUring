@@ -89,11 +89,27 @@ public sealed class IoUringTransportOptions
             : socketOptions.MaxWriteBufferSize;
         if (ThreadCount == 0)
             resolved.ThreadCount = GetAutomaticThreadCount(Environment.ProcessorCount, MaxConnections);
+        resolved._acceptQueueCapacity ??=
+            GetAutomaticAcceptQueueCapacity(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes, Math.Max(1, resolved.ThreadCount));
         return resolved;
     }
 
-    /// <summary>Capacity of the internal accept channel (buffered accepted-connection queue).</summary>
-    public int AcceptQueueCapacity { get; set; } = 1024;
+    private const int DefaultAcceptQueueCapacity = 1024;
+    private int? _acceptQueueCapacity;
+
+    /// <summary>
+    /// How many accepted connections of a ring can wait for Kestrel; then the ring stops accepting until there is room. 1024 by default,
+    /// or fewer if there is little memory: these connections receive already, but Kestrel's connection limit does not count them yet.
+    /// </summary>
+    public int AcceptQueueCapacity
+    {
+        get => _acceptQueueCapacity ?? DefaultAcceptQueueCapacity;
+        set => _acceptQueueCapacity = value;
+    }
+
+    /// <summary>What waits in the queues of the rings and in the common one can fill a quarter of the memory, at a megabyte each.</summary>
+    internal static int GetAutomaticAcceptQueueCapacity(long availableMemory, int rings) =>
+        (int)Math.Clamp(availableMemory / 4 / (1024 * 1024) / (2 * rings), 8, DefaultAcceptQueueCapacity);
 
     /// <summary>
     /// Size in bytes of a receive buffer, which is what one receive can deliver at most. <c>0</c>, the default, means 16 KB if a ring's
@@ -108,7 +124,7 @@ public sealed class IoUringTransportOptions
     /// <summary>
     /// Number of rings, each with its own IO thread. <c>0</c>, the default, chooses three rings for every four processors, at
     /// most 16: fewer cannot keep up with small requests, and more compete with the application for the processors. Connections are
-    /// spread evenly over the rings, but only a few connections use only a few of them. See <see cref="EnableReusePort"/> for how
+    /// spread evenly over the rings, but only a few connections use only a few of them. Every endpoint has its own rings. See <see cref="EnableReusePort"/> for how
     /// rings share the port.
     /// </summary>
     public int ThreadCount { get; set; }

@@ -38,10 +38,13 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
     private int _activeForwarders;
 
     private readonly record struct WorkerBuild(WorkerSet WorkerSet, int MergedCapacity);
-    private readonly record struct WorkerSet(EndPoint EndPoint, IMultiListenerWorker[] Workers, Socket? SharedListenSocket);
+    private readonly record struct WorkerSet(
+        EndPoint EndPoint, IMultiListenerWorker[] Workers, Socket? SharedListenSocket, bool OwnsSharedListenSocket);
 
     // The listening socket every ring accepts from (null with EnableReusePort, where each ring owns its own).
     private readonly Socket? _sharedListenSocket;
+    // Not if it comes from the application. Somebody else may be accepting from the same socket, so it is closed but not shut down.
+    private readonly bool _ownsSharedListenSocket;
 
     internal IReadOnlyList<IMultiListenerWorker> WorkersForTests => _workers;
 
@@ -60,8 +63,9 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
     public IoUringMultiListener(
         EndPoint endPoint,
         IoUringTransportOptions options,
-        ILoggerFactory loggerFactory)
-        : this(CreateWorkerBuild(endPoint, options, loggerFactory))
+        ILoggerFactory loggerFactory,
+        Socket? boundSocket = null)
+        : this(CreateWorkerBuild(endPoint, options, loggerFactory, boundSocket))
     {
     }
 
@@ -71,7 +75,7 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
     }
 
     private IoUringMultiListener(WorkerSet workerSet, int mergedCapacity)
-        : this(workerSet.EndPoint, mergedCapacity, workerSet.Workers, workerSet.SharedListenSocket)
+        : this(workerSet.EndPoint, mergedCapacity, workerSet.Workers, workerSet.SharedListenSocket, workerSet.OwnsSharedListenSocket)
     {
     }
 
@@ -79,7 +83,7 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
         EndPoint endPoint,
         int mergedCapacity,
         params IMultiListenerWorker[] workers)
-        : this(endPoint, mergedCapacity, workers, sharedListenSocket: null)
+        : this(endPoint, mergedCapacity, workers, sharedListenSocket: null, ownsSharedListenSocket: false)
     {
     }
 
@@ -87,12 +91,14 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
         EndPoint endPoint,
         int mergedCapacity,
         IMultiListenerWorker[] workers,
-        Socket? sharedListenSocket)
+        Socket? sharedListenSocket,
+        bool ownsSharedListenSocket)
     {
         EndPoint = workers.Length == 0 ? endPoint : workers[0].EndPoint;
         _workers = workers;
         // Before the forwarders start: the last one to end may have to stop the socket listening.
         _sharedListenSocket = sharedListenSocket;
+        _ownsSharedListenSocket = ownsSharedListenSocket;
         _mergedChannel = CreateMergedChannel(mergedCapacity);
         _forwardTasks = new Task[workers.Length];
         _activeForwarders = workers.Length;
@@ -134,11 +140,12 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
     private static WorkerBuild CreateWorkerBuild(
         EndPoint endPoint,
         IoUringTransportOptions options,
-        ILoggerFactory loggerFactory)
+        ILoggerFactory loggerFactory,
+        Socket? boundSocket)
     {
         int threadCount = options.ThreadCount;
         return new WorkerBuild(
-            CreateWorkerSet(endPoint, options, loggerFactory, threadCount),
+            CreateWorkerSet(endPoint, options, loggerFactory, threadCount, boundSocket),
             options.AcceptQueueCapacity * threadCount);
     }
 
@@ -146,7 +153,8 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
         EndPoint endPoint,
         IoUringTransportOptions options,
         ILoggerFactory loggerFactory,
-        int threadCount)
+        int threadCount,
+        Socket? boundSocket)
     {
         var workers = new IMultiListenerWorker[threadCount];
         var logger = loggerFactory.CreateLogger<IoUringConnectionListener>();
@@ -154,7 +162,7 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
         int createdWorkers = 0;
         uint setupFlags = GetSetupFlags(options);
         var admission = new ConnectionAdmission(options.MaxConnections);
-        bool reusePort = options.EnableReusePort && options.CreateListenSocket == null;
+        bool reusePort = options.EnableReusePort && boundSocket == null;
         Socket? sharedSocket = null;
         // Every ring constructed with the shared socket, including one whose Bind fails: any of them may still hold
         // a reference to the socket's handle after its disposal (quarantined), which decides whether rollback may
@@ -168,12 +176,10 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
         {
             // One exclusively bound socket for every ring: a second instance fails to bind, and no other process can
             // join the port later (as it could an SO_REUSEPORT group).
-            sharedSocket = options.CreateListenSocket is { } create
-                ? CreateSocket(create, endPoint)
-                : new Socket(endPoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            sharedSocket = boundSocket ?? new Socket(endPoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
             try
             {
-                if (options.CreateListenSocket == null)
+                if (boundSocket == null)
                     IoUringConnectionListener.Bind(sharedSocket, endPoint);
                 IoUringConnectionListener.Listen(sharedSocket, options.ListenBacklog, options.NoDelay);
                 publishedEndPoint = sharedSocket.LocalEndPoint ?? endPoint;
@@ -195,7 +201,7 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
                 // Accept requests wait on a shared socket exclusively: the kernel hands each new connection to the
                 // first one queued. A multishot accept stays first and would take every connection (measured:
                 // 256/0 over two rings); a single-shot accept requeues behind its siblings once it completes.
-                if (!reusePort)
+                if (!reusePort && threadCount > 1)
                     workerOptions.EnableMultishotAccept = false;
                 Ring? ring = null;
                 IoUringConnectionListener? worker = null;
@@ -237,24 +243,11 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
         {
             for (int i = createdWorkers - 1; i >= 0; i--)
                 workers[i].DisposeAsync().AsTask().GetAwaiter().GetResult();
-            ReleaseSharedListenSocket(sharedSocket, borrowers);
+            ReleaseSharedListenSocket(sharedSocket, owns: boundSocket == null, borrowers);
             throw;
         }
 
-        return new WorkerSet(publishedEndPoint, workers, sharedSocket);
-    }
-
-    /// <summary>The application binds the socket (<c>SocketTransportOptions.CreateBoundListenSocket</c>); listening is up to us.</summary>
-    private static Socket CreateSocket(Func<EndPoint, Socket> create, EndPoint endPoint)
-    {
-        try
-        {
-            return create(endPoint);
-        }
-        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
-        {
-            throw new AddressInUseException(ex.Message, ex);
-        }
+        return new WorkerSet(publishedEndPoint, workers, sharedSocket, OwnsSharedListenSocket: boundSocket == null);
     }
 
     // Test seam: configures each ring after construction and before Bind. Set only from tests that run alone.
@@ -334,7 +327,7 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
                 // socket any more, so new clients must be refused rather than queue up. (Unbind stops it itself,
                 // once the rings have cancelled their accepts.)
                 if (Volatile.Read(ref _acceptsClosedToApp) == 0)
-                    StopSharedListening(_sharedListenSocket);
+                    StopSharedListening();
             }
             ThrowCapturedFailures(failures);
         }
@@ -444,12 +437,20 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
         }
 
         // Every ring has stopped accepting from the shared socket: stop listening, so new clients are refused.
-        StopSharedListening(_sharedListenSocket);
+        StopSharedListening();
 
         ThrowCapturedFailures(failures);
     }
 
-    private static void StopSharedListening(Socket? socket)
+    private void StopSharedListening()
+    {
+        if (_ownsSharedListenSocket)
+            StopListening(_sharedListenSocket);
+        else
+            ReleaseSharedListenSocket(_sharedListenSocket, owns: false, _workers);
+    }
+
+    private static void StopListening(Socket? socket)
     {
         try { socket?.Shutdown(SocketShutdown.Both); }
         catch (SocketException) { }
@@ -457,17 +458,18 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
     }
 
     /// <summary>
-    /// Stops the shared socket listening and closes it, unless a ring still holds its reference to the handle: a
+    /// Stops the shared socket listening if it is ours, and closes it, unless a ring still holds its reference to the handle: a
     /// ring whose loop is wedged is quarantined with the socket (it may still use the descriptor), and closing a
     /// socket whose handle is still referenced waits for that reference (SafeSocketHandle.CloseAsIs spins until
     /// it is released), which would hang disposal. Such a socket stays reachable through the quarantined ring.
     /// </summary>
-    private static void ReleaseSharedListenSocket(Socket? socket, IEnumerable<IMultiListenerWorker> workers)
+    private static void ReleaseSharedListenSocket(Socket? socket, bool owns, IEnumerable<IMultiListenerWorker> workers)
     {
         if (socket is null)
             return;
 
-        StopSharedListening(socket);
+        if (owns)
+            StopListening(socket);
         if (!workers.Any(static worker => worker is IoUringConnectionListener { HoldsListenSocketReference: true }))
             socket.Dispose();
     }
@@ -509,7 +511,7 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
         }
 
         // Also when an unbind never finished (a wedged ring): the port must stop listening.
-        ReleaseSharedListenSocket(_sharedListenSocket, _workers);
+        ReleaseSharedListenSocket(_sharedListenSocket, _ownsSharedListenSocket, _workers);
 
         CompleteMergedWriter();
 

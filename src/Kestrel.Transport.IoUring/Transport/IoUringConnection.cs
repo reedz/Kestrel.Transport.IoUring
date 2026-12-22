@@ -164,8 +164,8 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         // Like SocketTransport: MaxReadBufferSize / MaxWriteBufferSize pause the writer, resume at half,
         // and null (or 0) means no limit.
         InputPauseThreshold = maxReadBufferSize ?? 0;
-        // The pipe pauses only at a flush.
-        _maxUnflushedBytes = InputPauseThreshold == 0 ? 64 * 1024 : (int)Math.Min(64 * 1024, InputPauseThreshold);
+        // The pipe pauses only at a flush, so this is how much more than its limit it can hold: 64 KB with the default of 1 MB.
+        _maxUnflushedBytes = InputPauseThreshold == 0 ? 64 * 1024 : (int)Math.Min(64 * 1024, InputPauseThreshold / 16);
         OutputPauseThreshold = maxWriteBufferSize ?? 0;
         _inputPipe = new Pipe(new PipeOptions(
             pool: memoryPool,
@@ -927,7 +927,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
                     // Pinning may take a moment.
                     if (IsShutDown)
                         break;
-                    while (!(gather ? TrySubmitPreparedSendMsg() : TrySubmitPreparedSend(length)))
+                    while (!(gather ? TrySubmitPreparedSendMsg() : TrySubmitPreparedSend(length)) && !IsShutDown)
                     {
                         await WaitForSqSpace().ConfigureAwait(false);
                         if (IsShutDown)
@@ -1038,14 +1038,22 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         return (int)Math.Min(total, int.MaxValue);
     }
 
+    /// <summary>
+    /// Makes room in a full submission queue by submitting what is in it. That takes long enough for an abort, after which nothing may be
+    /// sent.
+    /// </summary>
+    private unsafe bool TryGetSendSqe(out IoUringSqe* sqe)
+    {
+        if (_ring.TryGetSqe(out sqe))
+            return true;
+        _ring.Submit();
+        return !IsShutDown && _ring.TryGetSqe(out sqe);
+    }
+
     private unsafe bool TrySubmitPreparedSendMsg()
     {
-        if (!_ring.TryGetSqe(out IoUringSqe* sqe))
-        {
-            _ring.Submit();
-            if (!_ring.TryGetSqe(out sqe))
-                return false;
-        }
+        if (!TryGetSendSqe(out IoUringSqe* sqe))
+            return false;
 
         sqe->Opcode = IoUringConstants.IORING_OP_SENDMSG;
         SetSqeFd(sqe);
@@ -1060,12 +1068,8 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
 
     private unsafe bool TrySubmitPreparedSend(int length)
     {
-        if (!_ring.TryGetSqe(out IoUringSqe* sqe))
-        {
-            _ring.Submit();
-            if (!_ring.TryGetSqe(out sqe))
-                return false;
-        }
+        if (!TryGetSendSqe(out IoUringSqe* sqe))
+            return false;
 
         sqe->Opcode = IoUringConstants.IORING_OP_SEND;
         SetSqeFd(sqe);

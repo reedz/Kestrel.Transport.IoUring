@@ -139,6 +139,39 @@ public class SocketTransportOptionsTests
         created.SafeHandle.IsClosed.Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task CreateBoundListenSocket_WhoeverElseHasTheSocket_GoesOnAccepting(int threadCount)
+    {
+        if (!Ring.IsSupported) return;
+
+        // What a supervisor does that keeps the listening socket over restarts of the application.
+        using Socket original = SocketTransportOptions.CreateDefaultBoundListenSocket(new IPEndPoint(IPAddress.Loopback, 0));
+        original.Listen();
+        var borrowed = new SafeSocketHandle(original.Handle, ownsHandle: false);
+        var factory = CreateFactory(new SocketTransportOptions { CreateBoundListenSocket = _ => new Socket(borrowed) }, threadCount);
+        IConnectionListener listener = await factory.BindAsync(original.LocalEndPoint!);
+        await listener.UnbindAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        await listener.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+
+        using var client = new TcpClient();
+        await client.ConnectAsync((IPEndPoint)original.LocalEndPoint!);
+        using Socket accepted = await original.AcceptAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        ((IPEndPoint)accepted.RemoteEndPoint!).Port.Should().Be(((IPEndPoint)client.Client.LocalEndPoint!).Port);
+    }
+
+    [Theory]
+    [InlineData(192, 1, 24)] // a container with 256 MB
+    [InlineData(48, 4, 8)]
+    [InlineData(8 * 1024, 2, 512)]
+    [InlineData(64 * 1024, 4, 1024)]
+    public void AcceptQueue_IsShorterWithLittleMemory_UnlessItIsSet(int megabytes, int rings, int expected)
+    {
+        IoUringTransportOptions.GetAutomaticAcceptQueueCapacity(megabytes * 1024L * 1024, rings).Should().Be(expected);
+        new IoUringTransportOptions { AcceptQueueCapacity = 3000 }.ResolveWith(new SocketTransportOptions()).AcceptQueueCapacity.Should().Be(3000);
+    }
+
     [Fact]
     public async Task SocketBacklog_ReachesListen()
     {

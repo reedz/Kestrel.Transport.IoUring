@@ -44,6 +44,8 @@ Fixes
 - Reads that never finished after the application completed its output, or while it drained a large upload.
 - ConnectionClosed did not fire in some cases, and its callbacks could stall or deadlock the ring. They now run on the ThreadPool.
 - Connections still waiting to be accepted at shutdown were left open.
+- Without EnableDeferTaskRun, or before Linux 6.1, a busy ring could miss completions once its completion queue had overflowed, and
+  then use a whole processor without getting anywhere.
 - Linux before 6.15 can lose connections that a multishot accept takes; single-shot accepts are used there.
 - A log provider that throws no longer ends the process.
 - Data received for connections that are not reading is limited across the process, and so is the memory of the receive buffers.

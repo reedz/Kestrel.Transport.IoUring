@@ -496,6 +496,12 @@ public sealed class Ring : IDisposable
     private bool HasNodropOverflowBacklog =>
         SupportsNodropOverflowMaterialization && _sq.HasOverflowBacklog;
 
+    /// <summary>
+    /// The kernel holds completions back until it is asked for them: with DEFER_TASKRUN all, otherwise those the full queue had no room
+    /// for. A loop that is too busy to wait has to ask as well. It would miss the end of a receive, and go on cancelling it.
+    /// </summary>
+    private bool NeedsGetEvents => RequiresGetEventsToDrain || HasNodropOverflowBacklog;
+
     internal bool UsesSqPollThread => (SetupFlags & IoUringConstants.IORING_SETUP_SQPOLL) != 0;
 
     /// <summary>
@@ -529,9 +535,7 @@ public sealed class Ring : IDisposable
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         uint flushed;
         lock (SubmitLock) { flushed = _sq.Flush(); }
-        // With DEFER_TASKRUN, completions only run when we enter with GETEVENTS — pass it
-        // even on a "submit-only" call so the kernel processes any queued task work.
-        uint flags = RequiresGetEventsToDrain ? IoUringConstants.IORING_ENTER_GETEVENTS : 0u;
+        uint flags = NeedsGetEvents ? IoUringConstants.IORING_ENTER_GETEVENTS : 0u;
         if (NeedsSqPollWakeup())
             flags |= IoUringConstants.IORING_ENTER_SQ_WAKEUP;
         uint toSubmit = GetSubmitBudget(flushed);
@@ -551,9 +555,7 @@ public sealed class Ring : IDisposable
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         uint flushed;
         lock (SubmitLock) { flushed = _sq.Flush(); }
-        // With DEFER_TASKRUN, ALWAYS pass GETEVENTS — even when minComplete is 0 — so the
-        // kernel actually drains task work into CQEs.
-        uint flags = (minComplete > 0 || RequiresGetEventsToDrain)
+        uint flags = minComplete > 0 || NeedsGetEvents
             ? IoUringConstants.IORING_ENTER_GETEVENTS
             : 0u;
         if (NeedsSqPollWakeup())
@@ -609,6 +611,23 @@ public sealed class Ring : IDisposable
             throw new InvalidOperationException($"io_uring_enter failed with errno {err}");
         }
         return ret;
+    }
+
+    /// <summary>
+    /// The error with which the host refuses to enter this ring, or 0. For the start, when there is still a way back: later, a refusal that
+    /// looks temporary is not given up on.
+    /// </summary>
+    internal int CheckEnter()
+    {
+        int errno = 0;
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            if (InvokeEnter(0, 0, IoUringConstants.IORING_ENTER_GETEVENTS, out errno) >= 0)
+                return 0;
+            if (errno is not (IoUringConstants.EINTR or IoUringConstants.EAGAIN or IoUringConstants.EBUSY))
+                break;
+        }
+        return errno;
     }
 
     /// <summary>

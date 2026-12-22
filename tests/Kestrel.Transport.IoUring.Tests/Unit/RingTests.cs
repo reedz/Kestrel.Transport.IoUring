@@ -35,7 +35,7 @@ public class RingTests
     [Fact]
     public unsafe void BufferRing_Registration_Succeeds()
     {
-        if (!Ring.IsSupported) return;
+        if (!Ring.IsSupported || !TestTransport.HasSharedReceiveBuffers) return;
 
         using var ring = new Ring(32);
         using var bufRing = new ProvidedBufferRing(ring.Fd, bgid: 0, ringEntries: 16, bufferSize: 4096);
@@ -46,7 +46,7 @@ public class RingTests
     [Fact]
     public unsafe void BufferRing_SingleShot_Recv_WithCorrectFlag()
     {
-        if (!Ring.IsSupported) return;
+        if (!Ring.IsSupported || !TestTransport.HasSharedReceiveBuffers) return;
 
         // Create connected socket pair.
         var listener = new TcpListener(IPAddress.Loopback, 0);

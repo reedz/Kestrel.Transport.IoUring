@@ -12,7 +12,6 @@ internal static class TransportMetrics
 {
     internal const string MeterName = "Kestrel.Transport.IoUring";
 
-    private static readonly Meter s_meter = CreateMeter();
     private static long s_rejected;
     private static long s_acceptPauses;
     private static long s_buffersExhausted;
@@ -20,8 +19,18 @@ internal static class TransportMetrics
     private static long s_receiveRetries;
     private static long s_receiveRetriesHighWater;
 
-    /// <summary>Creates the instruments, if this is the first listener.</summary>
-    public static void Initialize() => _ = s_meter;
+    /// <summary>Creates the instruments, if this is the first listener. Never throws: subscribers are called from here, and may.</summary>
+    public static void Initialize()
+    {
+        try { _ = Instruments.Meter; }
+        catch (TypeInitializationException) { }
+    }
+
+    // Separate from the counters, which have to work even if this fails.
+    private static class Instruments
+    {
+        public static readonly Meter Meter = CreateMeter();
+    }
 
     private static Meter CreateMeter()
     {

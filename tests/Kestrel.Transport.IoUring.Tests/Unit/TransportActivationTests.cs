@@ -15,6 +15,7 @@ namespace Kestrel.Transport.IoUring.Tests.Unit;
 /// silent fall back to SocketTransport. Benchmarks and test lanes depend on this to avoid certifying
 /// io_uring results that were really produced by sockets.
 /// </summary>
+[Collection(Integration.ProcessWideResourcesCollection.Name)] // compares the process-wide counts of rings and buffers
 public class TransportActivationTests
 {
     private static IoUringTransportFactory CreateFactory(
@@ -129,22 +130,81 @@ public class TransportActivationTests
         binding.FallbackReason.Should().Contain("ENABLE_RINGS");
     }
 
-    [Fact]
-    public async Task Bind_WhenTheHostForbidsEnteringTheRing_FallsBack()
+    [Theory]
+    [InlineData(IoUringConstants.EPERM)]
+    [InlineData(IoUringConstants.EAGAIN)] // for ever
+    public async Task Bind_WhenTheHostForbidsEnteringTheRing_FallsBack_AndKeepsNothing(int errno)
     {
         if (!Ring.IsSupported) return;
 
-        const int EPERM = 1;
+        var rings = new List<Ring>();
         var factory = CreateFactory(
             new IoUringTransportOptions { ThreadCount = 1 },
             isSupported: () => true,
-            createRing: (entries, flags) => new Ring(entries, flags, static (_, _, _, _) => Ring.EnterInvocationResult.Failure(EPERM)));
+            createRing: (entries, flags) =>
+            {
+                rings.Add(new Ring(entries, flags, (_, _, _, _) => Ring.EnterInvocationResult.Failure(errno)));
+                return rings[^1];
+            });
+        long quarantined = IoUringQuarantine.QuarantinedRings, bufferMemory = ReceiveBufferMemory.Shared.Used;
 
         await using var listener = await factory.BindAsync(LoopbackAnyPort());
 
         var binding = factory.Bindings.Should().ContainSingle().Subject;
         binding.Mode.Should().Be(IoUringBindingMode.SocketFallback);
         binding.FallbackReason.Should().Contain("io_uring_enter");
+        rings.Should().OnlyContain(static ring => ring.IsDisposed, "the kernel never had a request");
+        IoUringQuarantine.QuarantinedRings.Should().Be(quarantined);
+        ReceiveBufferMemory.Shared.Used.Should().Be(bufferMemory);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Bind_AsksTheApplicationForItsSocketOnce(bool ringsWork)
+    {
+        if (!Ring.IsSupported) return;
+
+        int calls = 0;
+        var socketOptions = new SocketTransportOptions
+        {
+            CreateBoundListenSocket = endPoint =>
+            {
+                calls++;
+                return SocketTransportOptions.CreateDefaultBoundListenSocket(endPoint);
+            },
+        };
+        var factory = new IoUringTransportFactory(
+            Options.Create(TestTransport.Apply(new IoUringTransportOptions())),
+            Options.Create(socketOptions),
+            NullLoggerFactory.Instance,
+            isSupported: () => true,
+            createRing: ringsWork ? null : static (_, _) => throw new InvalidOperationException("injected"));
+
+        await using (await factory.BindAsync(LoopbackAnyPort()))
+            calls.Should().Be(1);
+
+        factory.Bindings.Should().ContainSingle().Which.Mode.Should().Be(
+            ringsWork ? IoUringBindingMode.IoUring : IoUringBindingMode.SocketFallback);
+    }
+
+    [Fact]
+    public async Task Bind_WhenTheApplicationsSocketCallbackFails_ReportsThat()
+    {
+        if (!Ring.IsSupported) return;
+
+        int calls = 0;
+        var socketOptions = new SocketTransportOptions
+        {
+            CreateBoundListenSocket = _ => { calls++; throw new InvalidOperationException("mine"); },
+        };
+        var factory = new IoUringTransportFactory(
+            Options.Create(TestTransport.Apply(new IoUringTransportOptions())), Options.Create(socketOptions), NullLoggerFactory.Instance);
+
+        Func<Task> bind = async () => await factory.BindAsync(LoopbackAnyPort());
+
+        (await bind.Should().ThrowAsync<InvalidOperationException>()).WithMessage("mine");
+        calls.Should().Be(1);
     }
 
     [Fact]

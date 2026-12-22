@@ -11,7 +11,7 @@ public class ReceiveBufferMemoryTests
     [Fact]
     public void Rings_AddBuffersOnlyWithinTheSharedLimit_AndGiveThemBack()
     {
-        if (!Ring.IsSupported || TestTransport.SingleShotLane) return;
+        if (!Ring.IsSupported || !TestTransport.HasSharedReceiveBuffers) return;
 
         const int Size = 16 * 1024;
         var memory = new ReceiveBufferMemory(48 * Size);
@@ -23,14 +23,32 @@ public class ReceiveBufferMemoryTests
             first.Grow().Should().BeTrue();
             first.Grow().Should().BeTrue();
             first.Count.Should().Be(32);
-            first.Grow().Should().BeFalse("64 would be too many");
-            second.Grow().Should().BeTrue();
+            first.Grow().Should().BeTrue();
+            first.Count.Should().Be(40, "64 would be too many");
             second.Grow().Should().BeFalse();
             memory.Used.Should().Be(48 * Size);
         }
 
-        memory.Used.Should().Be(32 * Size);
+        memory.Used.Should().Be(40 * Size);
         first.Dispose();
+        memory.Used.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(40, 32)] // as many as fit
+    [InlineData(4, 8)] // the least a ring works well with
+    public void NewRing_StartsWithFewerBuffers_IfMemoryIsShort(int free, int expected)
+    {
+        if (!Ring.IsSupported || !TestTransport.HasSharedReceiveBuffers) return;
+
+        const int Size = 16 * 1024;
+        var memory = new ReceiveBufferMemory(free * Size);
+        using var ring = new Ring(8);
+        using (var buffers = new ProvidedBufferRing(ring.Fd, 0, 1024, Size, initialBuffers: 64, memory, minimumBuffers: 8))
+        {
+            buffers.Count.Should().Be(expected);
+            memory.Used.Should().Be(expected * Size);
+        }
         memory.Used.Should().Be(0);
     }
 

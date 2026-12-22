@@ -508,6 +508,7 @@ public class MultiRingPortSharingTests
             // The other ring hands over what it accepts, because the first ring looks idle. (Half of them go to the first directly.)
             while (first.HandedOverForTests < 2)
             {
+                clients.Count.Should().BeLessThan(200);
                 var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 clients.Add(client);
                 await client.ConnectAsync(listener.EndPoint);
@@ -525,6 +526,52 @@ public class MultiRingPortSharingTests
                 catch (SocketException) { }
             }
             await Conformance.TransportHarness.WaitUntilAsync(() => first.AdmittedForTests == 0, "every place is given back");
+        }
+        finally
+        {
+            hold.Set();
+            foreach (Socket client in clients)
+                client.Dispose();
+            await listener.DisposeAsync().AsTask().WaitAsync(Limit);
+        }
+    }
+
+    [Fact]
+    public async Task RingThatIsStuck_GetsOnlyAFewConnections_AndTheOtherServesTheRest()
+    {
+        if (!Ring.IsSupported) return;
+
+        const int MaxConnections = 12, Cap = MaxConnections / (2 * 2);
+        using var hold = new ManualResetEventSlim(true);
+        using var held = new ManualResetEventSlim(false);
+        IoUringMultiListener listener = await BindAsync(reusePort: false, MaxConnections, rings: 2);
+        IoUringConnectionListener stuck = Workers(listener)[0], other = Workers(listener)[1];
+        stuck.IoLoopIterationHook = () =>
+        {
+            if (hold.IsSet) return;
+            held.Set();
+            hold.Wait();
+        };
+        var clients = new List<Socket>();
+        try
+        {
+            hold.Reset();
+            stuck.WakeIoLoopForTests();
+            held.Wait(Limit).Should().BeTrue();
+
+            // One of them can end up with the accept request of the ring that is stuck.
+            int served = MaxConnections - Cap - 1;
+            for (int i = 0; i < MaxConnections; i++)
+            {
+                var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                clients.Add(client);
+                await client.ConnectAsync(listener.EndPoint);
+            }
+            for (int i = 0; i < served; i++)
+                (await listener.AcceptAsync().AsTask().WaitAsync(Limit)).Should().NotBeNull();
+
+            stuck.HandedOverForTests.Should().BeInRange(1, Cap);
+            other.ActiveConnectionCountForTests.Should().BeGreaterThanOrEqualTo(served);
         }
         finally
         {
@@ -559,9 +606,10 @@ public class MultiRingPortSharingTests
                         await client.ConnectAsync(listener.EndPoint, stop.Token);
                     }
                     catch (Exception ex) when (ex is SocketException or OperationCanceledException) { continue; }
-                    // Whatever happens to the connection, the client must notice, also after the listener is gone.
-                    try { await client.ReceiveAsync(new byte[1]).WaitAsync(Limit); }
-                    catch (SocketException) { }
+                    // Not without a limit: Linux can forget a connection whose handshake ends while its listener closes, so that the
+                    // client never hears about it. (The same happens to a C program with accept(2).)
+                    try { await client.ReceiveAsync(new byte[1], stop.Token); }
+                    catch (Exception ex) when (ex is SocketException or OperationCanceledException) { }
                 }
             }))];
             await Task.Delay(30);
@@ -569,6 +617,10 @@ public class MultiRingPortSharingTests
             await listener.UnbindAsync();
             await accept.WaitAsync(Limit);
             await listener.DisposeAsync().AsTask().WaitAsync(Limit);
+            string local = $":{((IPEndPoint)listener.EndPoint).Port:X4}";
+            File.ReadLines("/proc/net/tcp").Select(static line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                .Where(row => row[1].EndsWith(local, StringComparison.Ordinal) && row[3] is "01" or "08")
+                .Should().BeEmpty("the server has closed every connection it accepted");
             stop.Cancel();
             await Task.WhenAll(connecting).WaitAsync(Limit);
 

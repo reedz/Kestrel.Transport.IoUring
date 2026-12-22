@@ -38,7 +38,8 @@ internal sealed unsafe class ProvidedBufferRing : IDisposable
     public int Count { get; private set; }
 
     public ProvidedBufferRing(
-        int ringFd, ushort bgid, int ringEntries, int bufferSize, int initialBuffers = int.MaxValue, ReceiveBufferMemory? memory = null)
+        int ringFd, ushort bgid, int ringEntries, int bufferSize, int initialBuffers = int.MaxValue, ReceiveBufferMemory? memory = null,
+        int minimumBuffers = int.MaxValue)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(initialBuffers, 1);
         _memory = memory ?? new ReceiveBufferMemory(long.MaxValue);
@@ -106,19 +107,25 @@ internal sealed unsafe class ProvidedBufferRing : IDisposable
         }
 
         initialBuffers = Math.Min(initialBuffers, ringEntries);
-        _memory.Add((long)initialBuffers * bufferSize);
+        while (initialBuffers > minimumBuffers && !_memory.TryAdd((long)initialBuffers * bufferSize))
+            initialBuffers = Math.Max(minimumBuffers, initialBuffers / 2);
+        if (initialBuffers <= minimumBuffers)
+            _memory.Add((long)initialBuffers * bufferSize);
         AddBuffers(initialBuffers);
     }
 
-    /// <summary>Gives the kernel twice as many buffers. False if it has all of them already, or memory is short.</summary>
+    /// <summary>Gives the kernel twice as many buffers, or as many as there is memory for. False if it gets none.</summary>
     public bool Grow()
     {
-        int added = Math.Min(Count, _ringEntries - Count);
-        if (added == 0 || !_memory.TryAdd((long)added * _bufferSize))
-            return false;
-
-        AddBuffers(added);
-        return true;
+        for (int added = Math.Min(Count, _ringEntries - Count); added > 0; added /= 2)
+        {
+            if (_memory.TryAdd((long)added * _bufferSize))
+            {
+                AddBuffers(added);
+                return true;
+            }
+        }
+        return false;
     }
 
     private void AddBuffers(int count)

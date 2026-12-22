@@ -66,8 +66,8 @@ use `services.AddIoUringTransport(...)`.
 | `BufferRingSize` | 0 (auto) | Receive buffers per ring; power of two. 0 starts with 64 and adds more whenever all of them are in use, up to 4096 per ring and an eighth of the memory available to the process. |
 | `ReceiveBufferSize` | 0 (auto) | Bytes per receive buffer. 0 means 16 KB for the buffers a ring's connections share, and 2 KB on kernels where every connection needs its own. |
 | `MaxConnections` | unlimited | Simultaneous connection limit for the listener, shared by all of its rings; excess connections are closed at once. Kestrel's `Limits.MaxConcurrentConnections` is usually the better limit. |
-| `AcceptQueueCapacity` | 1024 | Accepted connections waiting for Kestrel. When it is full the transport pauses accepting (clients wait in the listen backlog) instead of aborting connections. |
-| `ThreadCount` | 0 (auto) | Rings, each with its own IO thread. 0 means three for every four processors, at most 16. Connections are spread evenly over them; a few connections use only a few rings. With more than one, each ring binds its own `SO_REUSEPORT` socket by default (see `EnableReusePort`); an explicit port is first checked with an exclusive bind, so a second instance fails with Kestrel's "address already in use" like a single-ring listener. |
+| `AcceptQueueCapacity` | 1024 | Accepted connections of a ring that wait for Kestrel; fewer if there is little memory, because they receive already. When it is full the ring pauses accepting (clients wait in the listen backlog) instead of aborting connections. |
+| `ThreadCount` | 0 (auto) | Rings, each with its own IO thread. 0 means three for every four processors, at most 16. Connections are spread evenly over them; a few connections use only a few rings. Every endpoint has its own rings, so an application with many endpoints may want fewer. With more than one, each ring binds its own `SO_REUSEPORT` socket by default (see `EnableReusePort`); an explicit port is first checked with an exclusive bind, so a second instance fails with Kestrel's "address already in use" like a single-ring listener. |
 | `EnableReusePort` | `true` | With more than one ring: each ring accepts from its own `SO_REUSEPORT` socket. Any process running as the same user can join an `SO_REUSEPORT` group later and receive connections. `false` makes the rings accept from one exclusively bound socket that nothing else can join, which absorbs bursts of new connections much more slowly (see `docs/KNOWN-ISSUES.md`). |
 | `EnableMultishotAccept` | `true` | One accept request for many connections. Only used on Linux 6.15 and later, because older kernels can lose connections (see `docs/KNOWN-ISSUES.md`), and not with several rings and `EnableReusePort=false`. |
 | `EnableBufferRing` | `true` | Provided-buffer multishot receive. |
@@ -86,7 +86,7 @@ The `SocketTransportOptions` settings that mean the same thing here are honoured
 `Backlog` (unless `ListenBacklog` is set explicitly), and `MaxReadBufferSize` / `MaxWriteBufferSize` (the input and
 output pipe limits; `null` means unlimited). If `MaxWriteBufferSize` has its default of 64 KB, this transport uses 128 KB, which made
 large responses up to 40% faster; any other value applies as it is. A custom `CreateBoundListenSocket` is used as well; several rings
-then share the socket it returns. Configure them with `services.Configure<SocketTransportOptions>(...)`. Socket-specific settings such as `IOQueueCount`,
+then share the socket it returns, and it is closed but never shut down, so whoever else holds it can go on accepting. Configure them with `services.Configure<SocketTransportOptions>(...)`. Socket-specific settings such as `IOQueueCount`,
 `WaitForDataBeforeAllocatingBuffer` and `UnsafePreferInlineScheduling` do not apply; see `UnsafeInlineScheduling`.
 
 ### Shutdown

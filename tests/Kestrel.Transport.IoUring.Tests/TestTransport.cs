@@ -15,6 +15,10 @@ internal static class TestTransport
     /// </summary>
     public static bool SingleShotLane => Environment.GetEnvironmentVariable("TEST_IOURING_SINGLESHOT") == "1";
 
+    /// <summary>False in the single-shot lane and on kernels before 6.0: every connection has its own receive buffer.</summary>
+    public static bool HasSharedReceiveBuffers => !SingleShotLane &&
+        Native.IoUringKernelFeatures.ShouldUseBufferRing(true, Native.IoUringKernelFeatures.CurrentKernel());
+
     /// <summary>
     /// <c>TEST_IOURING_RING=plain|files|sqpoll</c>: every ring runs with that optional kernel feature, or with none of them, as on
     /// kernels before 6.0. A guard test fails the lane if the ring is not what it should be.

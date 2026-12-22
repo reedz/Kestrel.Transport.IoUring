@@ -128,8 +128,10 @@ public class ListenerTeardownTests
             Volatile.Write(ref wedging, 1);
             await client.GetStream().WriteAsync(new byte[] { 1 }); // wakes the loop into the wedge
             wedged.Wait(Limit).Should().BeTrue();
+            Task unbind = listener.UnbindAsync().AsTask();
 
             await listener.DisposeAsync().AsTask().WaitAsync(Limit);
+            await unbind.WaitAsync(Limit);
 
             IoUringQuarantine.Contains(listener).Should().BeTrue();
             ring.IsDisposed.Should().BeFalse();

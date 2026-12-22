@@ -87,6 +87,7 @@ internal sealed class ListenerRecvRetryState
     internal int RecvRetryCount => _recvRetrySet.Count;
     internal int RecvCancelRetryCount => _recvCancelRetrySet.Count;
     internal bool HasPendingRetryPassWork => _recvRetrySet.Count != 0 || _recvCancelRetrySet.Count != 0;
+    internal bool HasRecvCancelRetries => _recvCancelRetrySet.Count != 0;
     internal bool BlockedOnSq => _blockedOnSq;
     internal bool BudgetLimited => _budgetLimited;
 

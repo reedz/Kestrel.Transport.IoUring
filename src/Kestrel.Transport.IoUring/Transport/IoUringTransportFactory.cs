@@ -113,13 +113,43 @@ public sealed class IoUringTransportFactory :
                 cancellationToken).ConfigureAwait(false);
         }
 
-        // An application's own listening socket is lent to however many rings there are.
-        if (listenerOptions.ThreadCount > 1 || listenerOptions.CreateListenSocket != null)
+        // An application's own listening socket is lent to however many rings there are. It may exist only once, so find out before asking
+        // for it whether a ring works here at all.
+        Socket? ownListenSocket = null;
+        if (listenerOptions.CreateListenSocket is { } createListenSocket)
+        {
+            try
+            {
+                using Ring ring = _createRing((uint)_options.EffectiveRingSize, GetSetupFlags());
+                ring.EnableRings();
+                if (ring.CheckEnter() is not 0 and var errno)
+                    throw new InvalidOperationException($"io_uring_enter failed with errno {errno}");
+            }
+            catch (InvalidOperationException ex)
+            {
+                return await FallbackOrThrowAsync(
+                    endpoint,
+                    $"io_uring ring setup failed: {ex.Message}",
+                    ex,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                ownListenSocket = createListenSocket(endpoint);
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
+            {
+                throw new AddressInUseException(ex.Message, ex);
+            }
+        }
+
+        if (listenerOptions.ThreadCount > 1 || ownListenSocket != null)
         {
             _logger.LogInformation("Starting io_uring transport with {ThreadCount} rings.", listenerOptions.ThreadCount);
             try
             {
-                var multiListener = new IoUringMultiListener(endpoint, listenerOptions, _loggerFactory);
+                var multiListener = new IoUringMultiListener(endpoint, listenerOptions, _loggerFactory, ownListenSocket);
                 RecordIoUringBinding(multiListener);
                 return multiListener;
             }
@@ -135,10 +165,10 @@ public sealed class IoUringTransportFactory :
 
         // Before the ring, which has to be disposed if anything after it throws.
         var logger = _loggerFactory.CreateLogger<IoUringConnectionListener>();
-        Ring ring;
+        Ring listenerRing;
         try
         {
-            ring = _createRing((uint)_options.EffectiveRingSize, GetSetupFlags());
+            listenerRing = _createRing((uint)_options.EffectiveRingSize, GetSetupFlags());
         }
         catch (InvalidOperationException ex)
         {
@@ -151,13 +181,13 @@ public sealed class IoUringTransportFactory :
         IoUringConnectionListener? listener = null;
         try
         {
-            listener = new IoUringConnectionListener(endpoint, ring, listenerOptions, logger);
+            listener = new IoUringConnectionListener(endpoint, listenerRing, listenerOptions, logger);
             listener.Bind(listenerOptions.ListenBacklog);
         }
         catch (Exception ex)
         {
             if (listener == null)
-                ring.Dispose();
+                listenerRing.Dispose();
             else
                 await listener.DisposeAsync().ConfigureAwait(false);
             if (!IsRingSetupFailure(ex))
