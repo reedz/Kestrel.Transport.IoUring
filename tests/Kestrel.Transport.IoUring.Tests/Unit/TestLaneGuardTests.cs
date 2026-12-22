@@ -47,17 +47,6 @@ public class TestLaneGuardTests
         }
     }
 
-    /// <summary><c>EXPECT_DOTNET_MAJOR</c>: the runtime this test process actually runs on (roll-forward lanes).</summary>
-    [Fact]
-    public void RuntimeLane_RunsOnTheExpectedRuntimeMajor()
-    {
-        string? expected = Environment.GetEnvironmentVariable("EXPECT_DOTNET_MAJOR");
-        if (string.IsNullOrEmpty(expected)) return;
-
-        Environment.Version.Major.Should().Be(int.Parse(expected),
-            "the lane must run the tests on .NET {0}, not on whichever runtime happened to be installed", expected);
-    }
-
     /// <summary>
     /// <c>TEST_REQUIRE_NATIVE_IOURING=1</c>: io_uring tests skip themselves on hosts without io_uring, so a lane
     /// that is meant to cover io_uring must fail instead of passing vacuously.

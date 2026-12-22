@@ -38,8 +38,8 @@ public sealed class IoUringTransportOptions
 
     /// <summary>
     /// Creates the memory pool a listener (each multi-ring worker) gives its connections' pipes. Set by the factory to
-    /// Kestrel's pool on .NET 10 (<c>IMemoryPoolFactory&lt;byte&gt;</c>, the pool the socket transport uses); when
-    /// unset, listeners use <see cref="PinnedBlockMemoryPool"/>.
+    /// Kestrel's pool when the host registers one (<c>IMemoryPoolFactory&lt;byte&gt;</c>, the pool the socket transport
+    /// uses); when unset, listeners use <see cref="PinnedBlockMemoryPool"/>.
     /// </summary>
     internal Func<System.Buffers.MemoryPool<byte>>? MemoryPoolFactory { get; set; }
 

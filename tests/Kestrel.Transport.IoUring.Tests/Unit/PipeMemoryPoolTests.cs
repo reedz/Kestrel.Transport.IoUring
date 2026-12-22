@@ -15,8 +15,8 @@ using Xunit;
 namespace Kestrel.Transport.IoUring.Tests.Unit;
 
 /// <summary>
-/// Connection pipes take their memory from the listener's pool of recycled pinned 4 KiB blocks (Kestrel's pool on
-/// .NET 10, as the socket transport does), not from the pipe default, which kept allocating new arrays for large
+/// Connection pipes take their memory from the listener's pool of recycled pinned 4 KiB blocks (Kestrel's
+/// pool, as the socket transport does), not from the pipe default, which kept allocating new arrays for large
 /// responses (about 4x the page faults per request of the socket transport on a 118 KB static file).
 /// </summary>
 [Collection(ProcessWideResourcesCollection.Name)]
@@ -145,7 +145,6 @@ public class PipeMemoryPoolTests
         return count;
     }
 
-#if NET10_0_OR_GREATER
     [Fact]
     public async Task KestrelHost_GivesTheTransportKestrelsMemoryPool()
     {
@@ -174,7 +173,6 @@ public class PipeMemoryPoolTests
             await listener.DisposeAsync().AsTask().WaitAsync(Limit);
         }
     }
-#endif
 
     private sealed class CountingPool : MemoryPool<byte>
     {

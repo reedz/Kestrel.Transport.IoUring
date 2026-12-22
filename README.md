@@ -12,14 +12,13 @@ A Linux `io_uring` transport for ASP.NET Core Kestrel. It is registered as an
 - Multishot accept with automatic single-shot fallback.
 - Multishot receive backed by provided buffer rings, including cancellation under pipe backpressure.
 - Small-response sends through per-connection pinned scratch buffers.
-- Connection pipes on recycled pinned 4 KiB blocks: Kestrel's memory pool on .NET 10 (as the socket transport uses),
-  the same design on .NET 8/9.
+- Connection pipes on recycled pinned 4 KiB blocks: Kestrel's memory pool, as the socket transport uses.
 - Optional registered file descriptors (`EnableRegisteredFiles`).
 - Generation-tagged connection slots that reject stale completions.
 - One IO-loop thread per ring and optional multi-ring listeners (per-ring `SO_REUSEPORT` sockets by default, or one
   shared, exclusively bound socket).
 - Socket fallback for unsupported hosts, setup failures, and non-IP endpoints.
-- Targets .NET 8, .NET 9, and .NET 10.
+- Targets .NET 10 and .NET 11.
 
 ## Requirements
 
@@ -28,7 +27,7 @@ A Linux `io_uring` transport for ASP.NET Core Kestrel. It is registered as an
   Older kernels, and environments whose io_uring does not implement the opcodes the transport needs (checked with
   `IORING_REGISTER_PROBE`, for example gVisor's experimental support), use SocketTransport. Only Linux 6.17 has
   been tested.
-- .NET 8 or later.
+- .NET 10 or later.
 
 Containers or hosts that block `io_uring_setup` through seccomp,
 `kernel.io_uring_disabled`, or permissions use SocketTransport.

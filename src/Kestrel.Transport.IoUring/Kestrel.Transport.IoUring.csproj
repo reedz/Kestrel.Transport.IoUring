@@ -1,8 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <!-- PtsLibraryTfm lets the Phoronix profile build only the framework it runs (avoids restoring unused targeting packs). -->
-    <TargetFrameworks Condition="'$(PtsLibraryTfm)' == ''">net8.0;net9.0;net10.0</TargetFrameworks>
-    <TargetFrameworks Condition="'$(PtsLibraryTfm)' != ''">$(PtsLibraryTfm)</TargetFrameworks>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -46,7 +44,7 @@ v2.4.0
 - Receive retry after provided-buffer exhaustion is progress-driven, bounded and fair (fixes an ENOBUFS storm and
   client timeouts at thousands of connections); BufferRingSize 0 (default) sizes itself from MaxConnections.
 - Send path gathers many pipe segments into one SENDMSG (about 2x static-file throughput).
-- Connection pipes use recycled pinned 4 KiB blocks (Kestrel's memory pool on .NET 10, the same design on .NET 8/9)
+- Connection pipes use recycled pinned 4 KiB blocks (Kestrel's memory pool)
   instead of the shared ArrayPool: a 118 KB static file is 9-25% faster and now ahead of the socket transport.
 - A dead IO loop no longer hangs UnbindAsync/DisposeAsync and stops accepting; a fatal ring error after unbind still
   aborts connections; multi-ring UnbindAsync no longer throws for a cancelled token; the merged accept channel
@@ -71,8 +69,6 @@ v2.3.0
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
-    <!-- SourceLink needs a git checkout and a NuGet restore; neither exists in the Phoronix source bundle, which builds offline. -->
-    <PackageReference Include="Microsoft.SourceLink.GitHub" Version="8.0.0" PrivateAssets="All" Condition="'$(PtsLibraryTfm)' == ''" />
     <None Include="../../README.md" Pack="true" PackagePath="/" />
     <None Include="../../LICENSE" Pack="true" PackagePath="/" />
   </ItemGroup>
