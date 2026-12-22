@@ -171,7 +171,8 @@ dotnet run -c Release -f net11.0 --project benchmarks/Kestrel.Transport.IoUring.
   compare --arms sockets,iouring --pairs 12 --server-cpus 0-3 --client-cpus 8-15 --client-threads 8
 ```
 
-* An arm is `sockets` or `iouring`, optionally with variants: `iouring+inline+defer+rings4`. The baseline comes first.
+* An arm is `sockets` or `iouring`, optionally with variants: `iouring+inline+defer+rings4`. The baseline comes first. `iouring@directory`
+  runs the server from another build of the benchmarks, to compare two versions of the library.
 * One pair is both arms back to back in random order. Every sample gets a fresh server process, pinned before it starts, that
   reports which transport, how many rings and which kernel flags it really uses; a mismatch fails the sample.
 * A cell reports the geometric mean of its paired ratios with one-sided 95% bounds: `faster` (lower bound at least 1), `not
@@ -179,5 +180,7 @@ dotnet run -c Release -f net11.0 --project benchmarks/Kestrel.Transport.IoUring.
   what the slower one reached, with `wrk2`.
 * PASS needs every cell to be at least `not slower` and the geometric mean of all cells to be above 1. Any failed sample or request
   error fails its cell. Exit codes: 0 pass, 2 fail, 3 inconclusive. Every sample, failed ones included, is appended to `--output`.
+* Warm-up matters: pinned to one CPU, a server needs 20-30 s under load to reach its steady speed, with TLS 30-45 s, because compiling
+  competes with serving. Ratios taken before that were misleading. `--warmup` defaults to 30 s, and TLS gets half as much again.
 * `client` is the load generator's CPU use. Near 100% it is the bottleneck, and the ratio says little about the server.
 * Comparing `sockets` with itself (`--arms sockets,sockets+again`) shows the noise of a machine and how many pairs it needs.

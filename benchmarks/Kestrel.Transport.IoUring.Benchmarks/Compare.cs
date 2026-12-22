@@ -47,7 +47,7 @@ public static partial class Compare
         string[] arms = Get("--arms", "sockets,iouring").Split(',');
         int pairs = int.Parse(Get("--pairs", "12"));
         int seconds = int.Parse(Get("--duration", "8"));
-        int warmup = int.Parse(Get("--warmup", "5"));
+        int warmup = int.Parse(Get("--warmup", "30"));
         // Matched-load latency: both arms at this share of what the slower one reached. 0 skips it.
         double load = double.Parse(Get("--latency-load", "0"), CultureInfo.InvariantCulture);
         string serverCpus = Get("--server-cpus", "0");
@@ -156,15 +156,21 @@ public static partial class Compare
         try
         {
             int port = context.FirstPort + s_samples++ % 1000;
-            using Process process = Start("taskset", ["-c", context.ServerCpus, Environment.ProcessPath!, .. EntryPoint(), "server", arm, $"{port}", $"{workload.Tls}"]);
+            // "arm@directory" runs the server from another build of the benchmarks, to compare two versions of the library.
+            string[] build = arm.Split('@');
+            string[] entryPoint = build.Length == 1
+                ? [Environment.ProcessPath!, .. EntryPoint()]
+                : ["dotnet", Path.Combine(build[1], Path.GetFileName(typeof(Compare).Assembly.Location))];
+            using Process process = Start("taskset", ["-c", context.ServerCpus, .. entryPoint, "server", build[0], $"{port}", $"{workload.Tls}"]);
             try
             {
                 server = await ReadyAsync(process);
                 ServerInfo info = JsonSerializer.Deserialize<ServerInfo>(server)!;
-                if (info.Transport != arm.Split('+')[0])
+                if (info.Transport != build[0].Split('+')[0])
                     throw new InvalidOperationException($"the server uses {info.Transport}");
 
-                await LoadAsync(context, workload, port, context.Warmup, rate: null);
+                // TLS has more code to compile while the server is already busy.
+                await LoadAsync(context, workload, port, workload.Tls ? context.Warmup * 3 / 2 : context.Warmup, rate: null);
                 TimeSpan cpuBefore = process.TotalProcessorTime;
                 long started = Stopwatch.GetTimestamp();
                 (string text, TimeSpan clientCpu) = await LoadAsync(context, workload, port, context.Seconds, rate);
