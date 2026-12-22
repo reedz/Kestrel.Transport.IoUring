@@ -68,7 +68,8 @@ public static partial class Compare
         var random = new Random(seed);
         Console.WriteLine($"{arms[1]} vs {arms[0]}: {pairs} pairs of {seconds}s after {warmup}s warm-up, server CPUs {serverCpus}, " +
             $"client CPUs {clientCpus} ({clientThreads} threads), seed {seed}");
-        await using var log = new StreamWriter(output, append: true) { AutoFlush = true };
+        // Not shared: comparisons that run at the same time would overwrite each other's samples.
+        await using var log = new StreamWriter(new FileStream(output, FileMode.Append, FileAccess.Write, FileShare.None)) { AutoFlush = true };
         var context = new RunContext(serverCpus, clientCpus, clientThreads, warmup, seconds, firstPort);
         var ratios = new Dictionary<string, List<double>>();
         bool allPass = true, anyFail = false;

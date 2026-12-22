@@ -179,7 +179,8 @@ dotnet run -c Release -f net11.0 --project benchmarks/Kestrel.Transport.IoUring.
   slower` (at least 0.98), `SLOWER` (upper bound below 0.98) or `inconclusive`. `--latency-load 0.7` adds the p99 of both arms at 70% of
   what the slower one reached, with `wrk2`.
 * PASS needs every cell to be at least `not slower` and the geometric mean of all cells to be above 1. Any failed sample or request
-  error fails its cell. Exit codes: 0 pass, 2 fail, 3 inconclusive. Every sample, failed ones included, is appended to `--output`.
+  error fails its cell. Exit codes: 0 pass, 2 fail, 3 inconclusive. Every sample, failed ones included, is appended to `--output`,
+  which comparisons that run at the same time cannot share.
 * Warm-up matters: pinned to one CPU, a server needs 20-30 s under load to reach its steady speed, with TLS 30-45 s, because compiling
   competes with serving. Ratios taken before that were misleading. `--warmup` defaults to 30 s, and TLS gets half as much again.
 * `client` is the load generator's CPU use. Near 100% it is the bottleneck, and the ratio says little about the server.
