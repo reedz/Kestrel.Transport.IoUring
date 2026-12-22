@@ -45,6 +45,28 @@ jobs:
           --no-restore
           --output artifacts
 
+  # Weaker memory ordering, other system call numbers.
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    env:
+      TEST_REQUIRE_NATIVE_IOURING: 1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - run: uname -srm
+
+      - run: >-
+          dotnet test
+          tests/Kestrel.Transport.IoUring.Tests/Kestrel.Transport.IoUring.Tests.csproj
+          --framework net11.0
+          --configuration Release
+          --verbosity minimal
+
   socket-fallback:
     runs-on: ubuntu-24.04
     env:
