@@ -53,6 +53,8 @@ public static partial class Compare
         string serverCpus = Get("--server-cpus", "0");
         string clientCpus = Get("--client-cpus", "1");
         int clientThreads = int.Parse(Get("--client-threads", "1"));
+        // Comparisons that run at the same time on other CPUs need their own range of 1,000 ports.
+        int firstPort = int.Parse(Get("--first-port", "20000"));
         string output = Get("--output", "benchmark-results.jsonl");
         string? only = Get("--workloads", "") is { Length: > 0 } list ? list : null;
         Workload[] workloads = only is null
@@ -66,7 +68,7 @@ public static partial class Compare
         Console.WriteLine($"{arms[1]} vs {arms[0]}: {pairs} pairs of {seconds}s after {warmup}s warm-up, server CPUs {serverCpus}, " +
             $"client CPUs {clientCpus} ({clientThreads} threads), seed {seed}");
         await using var log = new StreamWriter(output, append: true) { AutoFlush = true };
-        var context = new RunContext(serverCpus, clientCpus, clientThreads, warmup, seconds);
+        var context = new RunContext(serverCpus, clientCpus, clientThreads, warmup, seconds, firstPort);
         var ratios = new Dictionary<string, List<double>>();
         bool allPass = true, anyFail = false;
         Console.WriteLine($"{"workload",-14} {"rps " + arms[0],12} {"rps " + arms[1],12}  {"ratio",6} {"95% bounds",15}  {"CPU/request",11}  {"client",6}  verdict");
@@ -119,7 +121,7 @@ public static partial class Compare
         return anyFail ? 2 : allPass ? 0 : 3;
     }
 
-    private sealed record RunContext(string ServerCpus, string ClientCpus, int ClientThreads, int Warmup, int Seconds);
+    private sealed record RunContext(string ServerCpus, string ClientCpus, int ClientThreads, int Warmup, int Seconds, int FirstPort);
 
     private static async Task<string> CompareLatencyAsync(
         RunContext context, string[] arms, Workload workload, List<Sample> samples, double load, int pairs, Random random, StreamWriter log)
@@ -146,14 +148,14 @@ public static partial class Compare
         return $"; p99 at {rate:N0}/s: {estimate.Ratio:F2} [{estimate.Lower:F2}, {estimate.Upper:F2}]";
     }
 
-    private static int s_port = 20_000;
+    private static int s_samples;
 
     private static async Task<Sample> MeasureAsync(RunContext context, int pair, string arm, Workload workload, int? rate)
     {
         string server = "";
         try
         {
-            int port = s_port = s_port >= 29_000 ? 20_000 : s_port + 1;
+            int port = context.FirstPort + s_samples++ % 1000;
             using Process process = Start("taskset", ["-c", context.ServerCpus, Environment.ProcessPath!, .. EntryPoint(), "server", arm, $"{port}", $"{workload.Tls}"]);
             try
             {

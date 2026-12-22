@@ -13,7 +13,7 @@ switch (args)
     default:
         Console.Error.WriteLine("""
             compare [--arms sockets,iouring] [--pairs 12] [--duration 8] [--warmup 5] [--latency-load 0.7] [--workloads a,b]
-                    [--server-cpus 0-3] [--client-cpus 4-7] [--client-threads 4] [--output results.jsonl] [--seed n]
+                    [--server-cpus 0-3] [--client-cpus 4-7] [--client-threads 4] [--output results.jsonl] [--seed n] [--first-port 20000]
             server <arm> <port> <tls>
             micro
             """);
