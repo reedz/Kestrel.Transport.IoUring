@@ -37,7 +37,7 @@ internal sealed unsafe class ProvidedBufferRing : IDisposable
             throw new ArgumentOutOfRangeException(nameof(ringEntries),
                 $"ringEntries must be a power of two between 1 and {IoUringTransportOptions.MaxRingEntries}.");
         }
-        if (bufferSize < 1 || (long)ringEntries * bufferSize > int.MaxValue)
+        if (bufferSize < 1 || (long)ringEntries * bufferSize > Array.MaxLength)
             throw new ArgumentOutOfRangeException(nameof(bufferSize));
 
         _ringFd = ringFd;
@@ -49,7 +49,7 @@ internal sealed unsafe class ProvidedBufferRing : IDisposable
         // The ring is an array of io_uring_buf (16 bytes each), with the header
         // (tail field at offset 14) overlapping bufs[0].
         nuint ringSize = (nuint)(ringEntries * sizeof(IoUringBuf));
-        nuint pageSize = 4096;
+        nuint pageSize = (nuint)Environment.SystemPageSize;
         _ringMemSize = (ringSize + pageSize - 1) & ~(pageSize - 1);
         _backingMemory = GC.AllocateArray<byte>(ringEntries * bufferSize, pinned: true);
 
@@ -77,9 +77,9 @@ internal sealed unsafe class ProvidedBufferRing : IDisposable
             1);
         if (ret < 0)
         {
+            int errno = Marshal.GetLastPInvokeError();
             Libc.munmap(_ringMem, _ringMemSize);
-            throw new InvalidOperationException(
-                $"IORING_REGISTER_PBUF_RING failed: {Marshal.GetLastPInvokeError()}");
+            throw new InvalidOperationException($"IORING_REGISTER_PBUF_RING failed: {errno}");
         }
 
         for (int i = 0; i < ringEntries; i++)

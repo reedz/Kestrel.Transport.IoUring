@@ -85,3 +85,28 @@ jobs:
           --framework net11.0
           --configuration Release
           --verbosity minimal
+
+  # Optional kernel features on every ring the tests build. A guard test fails the lane if the kernel dropped the feature.
+  ring-features:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ring: [defer, files, sqpoll]
+    env:
+      TEST_IOURING_RING: ${{ matrix.ring }}
+      TEST_REQUIRE_NATIVE_IOURING: 1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - run: >-
+          dotnet test
+          tests/Kestrel.Transport.IoUring.Tests/Kestrel.Transport.IoUring.Tests.csproj
+          --framework net11.0
+          --configuration Release
+          --verbosity minimal

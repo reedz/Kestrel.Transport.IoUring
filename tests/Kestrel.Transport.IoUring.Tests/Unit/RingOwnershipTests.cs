@@ -38,6 +38,7 @@ public class RingOwnershipTests
     public async Task SingleIssuer_ServesTrafficAndShutsDownCleanly(int threadCount, bool deferTaskRun)
     {
         if (!SupportsSingleIssuer) return;
+        if (deferTaskRun && TestTransport.RingLane == "sqpoll") return; // the kernel cannot combine them
 
         var factory = new IoUringTransportFactory(
             Options.Create(TestTransport.Apply(new IoUringTransportOptions
@@ -79,7 +80,7 @@ public class RingOwnershipTests
         if (!Ring.IsSupported) return;
 
         var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1, EnableRegisteredFiles = true });
-        var ring = new Ring((uint)options.EffectiveRingSize);
+        var ring = new Ring((uint)options.EffectiveRingSize, options.SetupFlags);
         var listener = new IoUringConnectionListener(
             new IPEndPoint(IPAddress.Loopback, 0),
             ring,
@@ -125,7 +126,7 @@ public class RingOwnershipTests
             EnableRegisteredFiles = true,
             MaxConnections = 64,
         });
-        var ring = new Ring((uint)options.EffectiveRingSize);
+        var ring = new Ring((uint)options.EffectiveRingSize, options.SetupFlags);
         var listener = new IoUringConnectionListener(
             new IPEndPoint(IPAddress.Loopback, 0),
             ring,

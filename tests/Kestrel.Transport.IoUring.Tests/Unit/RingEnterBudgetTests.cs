@@ -132,10 +132,10 @@ public class RingEnterBudgetTests
     }
 
     [Fact]
-    public Task Submit_SqPollRetryAfterEintr_PreservesFlushBudgetConditionally()
-        => RunWithTimeout(Submit_SqPollRetryAfterEintr_PreservesFlushBudgetConditionallyCore);
+    public Task SubmitAndWait_SqPollRetryAfterEintr_PreservesFlushBudgetConditionally()
+        => RunWithTimeout(SubmitAndWait_SqPollRetryAfterEintr_PreservesFlushBudgetConditionallyCore);
 
-    private unsafe void Submit_SqPollRetryAfterEintr_PreservesFlushBudgetConditionallyCore()
+    private unsafe void SubmitAndWait_SqPollRetryAfterEintr_PreservesFlushBudgetConditionallyCore()
     {
         if (!Ring.IsSupported) return;
 
@@ -149,12 +149,43 @@ public class RingEnterBudgetTests
 
         StageNops(ring, 2);
 
-        int submitted = ring.Submit();
+        int submitted = ring.SubmitAndWait(1);
 
         enter.Calls.Select(static call => call.ToSubmit)
             .Should().Equal(new uint[] { 2u, 0u },
-                "when SQPOLL survives setup fallback, Submit should stay flush-gated and retry EINTR with a zero budget");
+                "when SQPOLL survives setup fallback, submission should stay flush-gated and retry EINTR with a zero budget");
         submitted.Should().Be(0);
+    }
+
+    [Fact]
+    public Task Submit_WithAPollThread_EntersTheKernelOnlyToWakeIt()
+        => RunWithTimeout(Submit_WithAPollThread_EntersTheKernelOnlyToWakeItCore);
+
+    private unsafe void Submit_WithAPollThread_EntersTheKernelOnlyToWakeItCore()
+    {
+        if (!Ring.IsSupported) return;
+
+        var enterFlags = new List<uint>();
+        using var ring = new Ring(64, IoUringConstants.IORING_SETUP_SQPOLL, (fd, toSubmit, minComplete, flags) =>
+        {
+            enterFlags.Add(flags);
+            int result = IoUringNative.IoUringEnter(fd, toSubmit, minComplete, flags);
+            return new Ring.EnterInvocationResult(result, result < 0 ? Marshal.GetLastPInvokeError() : 0);
+        });
+        if ((ring.SetupFlags & IoUringConstants.IORING_SETUP_SQPOLL) == 0)
+            return;
+
+        for (int i = 1; i <= 50; i++)
+        {
+            StageNops(ring, 1);
+            ring.Submit();
+            SpinWait.SpinUntil(() => ring.AvailableCompletions == 1, TimeSpan.FromSeconds(10)).Should().BeTrue();
+            ring.AdvanceCompletion();
+            ring.SubmitAndWait(0);
+        }
+
+        enterFlags.Where(flags => (flags & IoUringConstants.IORING_ENTER_SQ_WAKEUP) == 0).Should().BeEmpty();
+        enterFlags.Count.Should().BeLessThan(50, "an awake poll thread picks the entries up by itself");
     }
 
     [Fact]

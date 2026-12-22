@@ -30,7 +30,7 @@ public class CompletionPassBoundTests
         const int injected = 32;
         const int passLimit = 4;
         var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1 });
-        var ring = new Ring((uint)options.EffectiveRingSize);
+        var ring = new Ring((uint)options.EffectiveRingSize, options.SetupFlags);
         var passes = new ConcurrentQueue<int>();
         int inject = 0;
         var listener = new IoUringConnectionListener(

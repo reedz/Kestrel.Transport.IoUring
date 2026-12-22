@@ -49,6 +49,7 @@ internal static class IoUringConstants
 
     public const uint IORING_FEAT_SINGLE_MMAP = 1u;
     public const uint IORING_FEAT_NODROP = 1u << 1;
+    public const uint IORING_FEAT_SQPOLL_NONFIXED = 1u << 7;
 
     /// <summary>User-data sentinel for the persistent eventfd READ SQE used to wake the IO loop on sends.</summary>
     public const ulong EVENTFD_USER_DATA = ulong.MaxValue - 1;

@@ -15,6 +15,12 @@ internal static class TestTransport
     /// </summary>
     public static bool SingleShotLane => Environment.GetEnvironmentVariable("TEST_IOURING_SINGLESHOT") == "1";
 
+    /// <summary>
+    /// <c>TEST_IOURING_RING=defer|files|sqpoll</c>: every ring runs with that optional kernel feature. A guard test fails the
+    /// lane if the kernel did not accept it.
+    /// </summary>
+    public static string? RingLane => Environment.GetEnvironmentVariable("TEST_IOURING_RING") is { Length: > 0 } lane ? lane : null;
+
     public static IoUringTransportOptions Apply(IoUringTransportOptions options)
     {
         ApplyLane(options);
@@ -25,5 +31,17 @@ internal static class TestTransport
     {
         if (SingleShotLane)
             options.EnableBufferRing = false;
+        switch (RingLane)
+        {
+            case "defer":
+                options.EnableSingleIssuer = options.EnableDeferTaskRun = true;
+                break;
+            case "files":
+                options.EnableRegisteredFiles = true;
+                break;
+            case "sqpoll":
+                options.EnableSqPoll = true;
+                break;
+        }
     }
 }

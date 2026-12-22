@@ -213,12 +213,13 @@ public sealed class IoUringTransportOptions
             uint flags = 0;
             if (EnableSqPoll)
                 flags |= IoUringConstants.IORING_SETUP_SQPOLL;
-            if (EnableCoopTaskRun)
+            // The kernel rejects a poll thread together with cooperative or deferred task work.
+            if (EnableCoopTaskRun && !EnableSqPoll)
                 flags |= IoUringConstants.IORING_SETUP_COOP_TASKRUN;
             if (EnableSingleIssuer)
                 flags |= IoUringConstants.IORING_SETUP_SINGLE_ISSUER | IoUringConstants.IORING_SETUP_R_DISABLED;
             // DEFER_TASKRUN requires SINGLE_ISSUER; the kernel will EINVAL otherwise (and Ring will retry).
-            if (EnableDeferTaskRun && EnableSingleIssuer)
+            if (EnableDeferTaskRun && EnableSingleIssuer && !EnableSqPoll)
                 flags |= IoUringConstants.IORING_SETUP_DEFER_TASKRUN;
             return flags;
         }
@@ -248,7 +249,7 @@ public sealed class IoUringTransportOptions
             while (size < wanted)
                 size <<= 1;
 
-            while (size > 1 && (long)size * ReceiveBufferSize > int.MaxValue)
+            while (size > 1 && (long)size * ReceiveBufferSize > Array.MaxLength)
                 size >>= 1;
             return size;
         }
@@ -283,7 +284,7 @@ public sealed class IoUringTransportOptions
             (BufferRingSize != 0 && (BufferRingSize > MaxRingEntries || !IsPowerOfTwo(BufferRingSize))))
             throw new ArgumentOutOfRangeException(nameof(BufferRingSize),
                 $"BufferRingSize must be 0 (auto) or a power of two between 1 and {MaxRingEntries}.");
-        if ((long)EffectiveBufferRingSize * ReceiveBufferSize > int.MaxValue)
+        if ((long)EffectiveBufferRingSize * ReceiveBufferSize > Array.MaxLength)
             throw new ArgumentOutOfRangeException(nameof(BufferRingSize),
                 "BufferRingSize multiplied by ReceiveBufferSize must fit in a managed array.");
         if ((long)AcceptQueueCapacity * ThreadCount > int.MaxValue)

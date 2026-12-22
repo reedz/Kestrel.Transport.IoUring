@@ -604,10 +604,19 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
 
         public static void Write(ref EventFdWakeAdapter self)
         {
-            Libc.write(
-                self._listener._eventFd,
-                Unsafe.AsPointer(ref self._listener._eventFdWriteBuf[0]),
-                sizeof(ulong));
+            nint written;
+            do
+            {
+                written = Libc.write(
+                    self._listener._eventFd,
+                    Unsafe.AsPointer(ref self._listener._eventFdWriteBuf[0]),
+                    sizeof(ulong));
+            }
+            while (written < 0 && Marshal.GetLastPInvokeError() == IoUringConstants.EINTR);
+
+            // EAGAIN means the counter is saturated: a wake is pending anyway. Nothing else is expected.
+            if (written < 0 && Marshal.GetLastPInvokeError() != IoUringConstants.EAGAIN)
+                self._listener._logger.LogError("Waking the io_uring loop failed with errno {Errno}.", Marshal.GetLastPInvokeError());
         }
 
         public static ValueTask CloseAsync(ref EventFdWakeAdapter self)

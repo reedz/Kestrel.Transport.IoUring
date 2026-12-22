@@ -63,7 +63,7 @@ public class PipeMemoryPoolTests
         });
         var listener = new IoUringConnectionListener(
             new IPEndPoint(IPAddress.Loopback, 0),
-            new Ring((uint)options.EffectiveRingSize),
+            new Ring((uint)options.EffectiveRingSize, options.SetupFlags),
             options,
             NullLogger<IoUringConnectionListener>.Instance);
         listener.Bind(options.ListenBacklog);
@@ -116,7 +116,7 @@ public class PipeMemoryPoolTests
         int eventFdsBefore = CountEventFds();
         for (int i = 0; i < 3; i++)
         {
-            using var ring = new Ring((uint)options.EffectiveRingSize);
+            using var ring = new Ring((uint)options.EffectiveRingSize, options.SetupFlags);
             Action create = () => _ = new IoUringConnectionListener(
                 new IPEndPoint(IPAddress.Loopback, 0),
                 ring,

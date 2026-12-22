@@ -74,7 +74,8 @@ public sealed class Ring : IDisposable
     {
         if (Environment.GetEnvironmentVariable("IOURING_FORCE_FALLBACK") == "1")
             return false;
-        if (!OperatingSystem.IsLinux())
+        // The message header and offsets this library lays out by hand are those of 64-bit Linux.
+        if (!OperatingSystem.IsLinux() || !Environment.Is64BitProcess)
             return false;
         if (!IoUringKernelFeatures.MeetsCoreMinimum(IoUringKernelFeatures.CurrentKernel()))
             return false;
@@ -163,6 +164,19 @@ public sealed class Ring : IDisposable
             p = default;
             p.Flags = setupFlags;
             fd = IoUringNative.IoUringSetup(entries, &p);
+        }
+        // Before 5.11 a poll thread only served registered files and refused ACCEPT: the ring would be created and then
+        // never accept a connection.
+        if ((setupFlags & IoUringConstants.IORING_SETUP_SQPOLL) != 0 &&
+            (p.Features & IoUringConstants.IORING_FEAT_SQPOLL_NONFIXED) == 0)
+        {
+            Libc.close(fd);
+            setupFlags &= ~IoUringConstants.IORING_SETUP_SQPOLL;
+            p = default;
+            p.Flags = setupFlags;
+            fd = IoUringNative.IoUringSetup(entries, &p);
+            if (fd < 0)
+                throw new InvalidOperationException($"io_uring_setup failed with errno {Marshal.GetLastPInvokeError()} (flags=0x{setupFlags:x})");
         }
         SetupFlags = setupFlags;
         _features = p.Features;
@@ -512,6 +526,7 @@ public sealed class Ring : IDisposable
     /// </returns>
     public int Submit()
     {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         uint flushed;
         lock (SubmitLock) { flushed = _sq.Flush(); }
         // With DEFER_TASKRUN, completions only run when we enter with GETEVENTS — pass it
@@ -520,8 +535,9 @@ public sealed class Ring : IDisposable
         if (NeedsSqPollWakeup())
             flags |= IoUringConstants.IORING_ENTER_SQ_WAKEUP;
         uint toSubmit = GetSubmitBudget(flushed);
-        if (toSubmit == 0 && flags == 0)
-            return 0;
+        // An awake SQPOLL thread picks the entries up by itself; entering the kernel is what that mode avoids.
+        if (flags == 0 && (toSubmit == 0 || UsesSqPollThread))
+            return (int)toSubmit;
         return Enter(toSubmit, 0, flags);
     }
 
@@ -532,6 +548,7 @@ public sealed class Ring : IDisposable
     /// </returns>
     public int SubmitAndWait(uint minComplete)
     {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         uint flushed;
         lock (SubmitLock) { flushed = _sq.Flush(); }
         // With DEFER_TASKRUN, ALWAYS pass GETEVENTS — even when minComplete is 0 — so the
@@ -542,6 +559,8 @@ public sealed class Ring : IDisposable
         if (NeedsSqPollWakeup())
             flags |= IoUringConstants.IORING_ENTER_SQ_WAKEUP;
         uint toSubmit = GetSubmitBudget(flushed);
+        if (flags == 0 && (toSubmit == 0 || UsesSqPollThread))
+            return (int)toSubmit;
         return Enter(toSubmit, minComplete, flags);
     }
 
@@ -647,12 +666,13 @@ public sealed class Ring : IDisposable
     /// <summary>Advances the completion queue head past the last peeked entry.</summary>
     public void AdvanceCompletion()
     {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         if (_cq.AdvanceHead())
             _terminalCompletions++;
     }
 
     /// <summary>Gets the number of completion queue entries ready to be consumed.</summary>
-    public uint AvailableCompletions => _cq.Available;
+    public uint AvailableCompletions => IsDisposed ? 0 : _cq.Available;
 
     /// <summary>Number of completion queue entries the kernel allocated (by default twice the SQ size).</summary>
     internal uint CqEntries => _cq.RingEntries;

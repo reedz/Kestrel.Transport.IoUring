@@ -26,7 +26,7 @@ public class GenerationWrapTests
         var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1, MaxConnections = 1 });
         var listener = new IoUringConnectionListener(
             new IPEndPoint(IPAddress.Loopback, 0),
-            new Ring((uint)options.EffectiveRingSize),
+            new Ring((uint)options.EffectiveRingSize, options.SetupFlags),
             options,
             NullLogger<IoUringConnectionListener>.Instance);
         listener.Bind(options.ListenBacklog);

@@ -83,7 +83,7 @@ public class AcceptAdmissionTests
         var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1, AcceptQueueCapacity = 1 });
         var listener = new IoUringConnectionListener(
             new IPEndPoint(IPAddress.Loopback, 0),
-            new Ring((uint)options.EffectiveRingSize),
+            new Ring((uint)options.EffectiveRingSize, options.SetupFlags),
             options,
             NullLogger<IoUringConnectionListener>.Instance);
         listener.Bind(options.ListenBacklog);
@@ -151,7 +151,7 @@ public class AcceptAdmissionTests
         var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1, MaxConnections = maxConnections });
         var listener = new IoUringConnectionListener(
             new IPEndPoint(IPAddress.Loopback, 0),
-            new Ring((uint)options.EffectiveRingSize),
+            new Ring((uint)options.EffectiveRingSize, options.SetupFlags),
             options,
             NullLogger<IoUringConnectionListener>.Instance,
             admission);

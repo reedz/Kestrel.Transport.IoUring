@@ -21,7 +21,7 @@ public class BindingThreadExitTests
         var logger = new WarningLogger();
         var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1 });
         var listener = new IoUringConnectionListener(
-            new IPEndPoint(IPAddress.Loopback, 0), new Ring((uint)options.EffectiveRingSize), options, logger);
+            new IPEndPoint(IPAddress.Loopback, 0), new Ring((uint)options.EffectiveRingSize, options.SetupFlags), options, logger);
         var binder = new Thread(() => listener.Bind(options.ListenBacklog));
         binder.Start();
         binder.Join();

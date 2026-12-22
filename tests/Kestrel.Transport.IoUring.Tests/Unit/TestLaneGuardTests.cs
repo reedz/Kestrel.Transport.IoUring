@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using FluentAssertions;
+using Kestrel.Transport.IoUring.Native;
 using Kestrel.Transport.IoUring.Transport;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -24,7 +25,7 @@ public class TestLaneGuardTests
         var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1 });
         var listener = new IoUringConnectionListener(
             new IPEndPoint(IPAddress.Loopback, 0),
-            new Ring((uint)options.EffectiveRingSize),
+            new Ring((uint)options.EffectiveRingSize, options.SetupFlags),
             options,
             NullLogger<IoUringConnectionListener>.Instance);
         listener.Bind(options.ListenBacklog);
@@ -40,6 +41,34 @@ public class TestLaneGuardTests
             read.Buffer.Length.Should().BeGreaterThan(0);
             connection.Transport.Input.AdvanceTo(read.Buffer.End);
             await connection.DisposeAsync();
+        }
+        finally
+        {
+            await listener.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task RingLane_ReallyUsesTheFeature()
+    {
+        if (TestTransport.RingLane is not { } lane) return;
+
+        Ring.IsSupported.Should().BeTrue();
+        var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1 });
+        var ring = new Ring((uint)options.EffectiveRingSize, options.SetupFlags);
+        var listener = new IoUringConnectionListener(
+            new IPEndPoint(IPAddress.Loopback, 0), ring, options, NullLogger<IoUringConnectionListener>.Instance);
+        listener.Bind(options.ListenBacklog);
+        try
+        {
+            bool active = lane switch
+            {
+                "defer" => (ring.SetupFlags & IoUringConstants.IORING_SETUP_DEFER_TASKRUN) != 0,
+                "files" => ring.HasRegisteredFiles,
+                "sqpoll" => (ring.SetupFlags & IoUringConstants.IORING_SETUP_SQPOLL) != 0,
+                _ => throw new InvalidOperationException($"Unknown lane '{lane}'."),
+            };
+            active.Should().BeTrue("the kernel drops features it does not support, and this lane would then test nothing new");
         }
         finally
         {

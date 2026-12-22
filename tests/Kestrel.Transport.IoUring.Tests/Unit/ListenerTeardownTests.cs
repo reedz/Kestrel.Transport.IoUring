@@ -28,7 +28,7 @@ public class ListenerTeardownTests
         ForeignEventFdRead? foreign = null)
     {
         var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1 });
-        var ring = new Ring((uint)options.EffectiveRingSize);
+        var ring = new Ring((uint)options.EffectiveRingSize, options.SetupFlags);
         foreign?.Attach(ring);
         var listener = new IoUringConnectionListener(
             new IPEndPoint(IPAddress.Loopback, 0),
@@ -192,7 +192,7 @@ public class ListenerTeardownTests
             UnsafeInlineScheduling = inline,
             MemoryPoolFactory = () => pool,
         });
-        var ring = new Ring((uint)options.EffectiveRingSize);
+        var ring = new Ring((uint)options.EffectiveRingSize, options.SetupFlags);
         foreign.Attach(ring);
         var listener = new IoUringConnectionListener(
             new IPEndPoint(IPAddress.Loopback, 0), ring, options, NullLogger<IoUringConnectionListener>.Instance)
