@@ -60,7 +60,7 @@ public class SocketTransportOptionsTests
         {
             ServerSideNoDelay(connection).Should().BeTrue();
             connection.InputPauseThreshold.Should().Be(1024 * 1024);
-            connection.OutputPauseThreshold.Should().Be(64 * 1024);
+            connection.OutputPauseThreshold.Should().Be(2 * 64 * 1024, "64 KB may wait behind a send of 64 KB, which stays in the pipe until it completes");
         }
         finally
         {

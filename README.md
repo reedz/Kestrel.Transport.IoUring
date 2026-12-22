@@ -82,7 +82,8 @@ polls for work) are off. `Bindings[..].SetupFlags` shows what the kernel accepte
 
 The `SocketTransportOptions` settings that mean the same thing here are honoured: `NoDelay` (default `true`),
 `Backlog` (unless `ListenBacklog` is set explicitly), and `MaxReadBufferSize` / `MaxWriteBufferSize` (the input and
-output pipe limits; `null` means unlimited). Configure them with
+output pipe limits; `null` means unlimited). Up to `MaxWriteBufferSize` bytes can wait behind a send of the same size, so a connection
+whose client reads slowly can hold twice that much. Configure them with
 `services.Configure<SocketTransportOptions>(...)`. Socket-specific settings such as `IOQueueCount`,
 `WaitForDataBeforeAllocatingBuffer` and `UnsafePreferInlineScheduling` do not apply; see `UnsafeInlineScheduling`.
 
