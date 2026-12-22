@@ -63,7 +63,8 @@ internal sealed class TransportHarness : IAsyncDisposable
         Action<IoUringTransportOptions>? configure = null,
         Action<SocketTransportOptions>? configureSockets = null,
         ILoggerFactory? loggerFactory = null,
-        MemoryPool<byte>? customPool = null)
+        MemoryPool<byte>? customPool = null,
+        IPAddress? address = null)
     {
         var socketOptions = new SocketTransportOptions();
         configureSockets?.Invoke(socketOptions);
@@ -90,7 +91,7 @@ internal sealed class TransportHarness : IAsyncDisposable
                 Options.Create(options), Options.Create(socketOptions), loggerFactory, new SinglePool(customPool));
         }
 
-        return new TransportHarness(kind, await factory.BindAsync(new IPEndPoint(IPAddress.Loopback, 0)), pool);
+        return new TransportHarness(kind, await factory.BindAsync(new IPEndPoint(address ?? IPAddress.Loopback, 0)), pool);
     }
 
     /// <summary>Connects a client. <paramref name="receiveBuffer"/> must be small before connecting to stall a sender early.</summary>

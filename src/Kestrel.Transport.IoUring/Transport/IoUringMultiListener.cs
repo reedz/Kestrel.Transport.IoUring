@@ -171,7 +171,7 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
             sharedSocket = new Socket(endPoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
             try
             {
-                IoUringConnectionListener.BindAndListen(sharedSocket, endPoint, options.ListenBacklog);
+                IoUringConnectionListener.BindAndListen(sharedSocket, endPoint, options.ListenBacklog, options.NoDelay);
                 publishedEndPoint = sharedSocket.LocalEndPoint ?? endPoint;
             }
             catch

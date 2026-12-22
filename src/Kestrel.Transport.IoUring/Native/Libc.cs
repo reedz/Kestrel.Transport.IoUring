@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Net;
 using System.Runtime.InteropServices;
 
 namespace Kestrel.Transport.IoUring.Native;
@@ -40,6 +42,43 @@ internal static partial class Libc
     {
         int* linger = stackalloc int[2] { 1, 0 }; // struct linger: l_onoff, l_linger
         return setsockopt(socketFd, IoUringConstants.SOL_SOCKET, IoUringConstants.SO_LINGER, (nint)linger, 8);
+    }
+
+    [LibraryImport("libc")]
+    private static unsafe partial int getpeername(int sockfd, byte* addr, uint* addrlen);
+
+    [LibraryImport("libc")]
+    private static unsafe partial int getsockname(int sockfd, byte* addr, uint* addrlen);
+
+    /// <summary>The address of a TCP socket's peer, or null if it is not connected any more.</summary>
+    internal static unsafe IPEndPoint? GetPeerEndPoint(int socketFd)
+    {
+        byte* address = stackalloc byte[MaxAddressSize];
+        uint size = MaxAddressSize;
+        return getpeername(socketFd, address, &size) == 0 ? ToEndPoint(address) : null;
+    }
+
+    /// <summary>A TCP socket's own address.</summary>
+    internal static unsafe IPEndPoint? GetLocalEndPoint(int socketFd)
+    {
+        byte* address = stackalloc byte[MaxAddressSize];
+        uint size = MaxAddressSize;
+        return getsockname(socketFd, address, &size) == 0 ? ToEndPoint(address) : null;
+    }
+
+    private const int MaxAddressSize = 28; // sizeof(struct sockaddr_in6)
+
+    // struct sockaddr_in: family, port (big endian), address at 4; sockaddr_in6: flow info at 4, address at 8, scope at 24.
+    private static unsafe IPEndPoint? ToEndPoint(byte* address)
+    {
+        const ushort AF_INET = 2, AF_INET6 = 10;
+        int port = BinaryPrimitives.ReadUInt16BigEndian(new ReadOnlySpan<byte>(address + 2, 2));
+        return *(ushort*)address switch
+        {
+            AF_INET => new IPEndPoint(new IPAddress(new ReadOnlySpan<byte>(address + 4, 4)), port),
+            AF_INET6 => new IPEndPoint(new IPAddress(new ReadOnlySpan<byte>(address + 8, 16), *(uint*)(address + 24)), port),
+            _ => null,
+        };
     }
 
     [LibraryImport("libc", SetLastError = true)]

@@ -807,10 +807,6 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     internal bool SendLoopCompleted { get; private set; } = true;
 
     private MemoryHandle _sendHandle;
-    private const int SmallSendBufferSize = 4096;
-    private byte[]? _smallSendBuffer;
-    private nint _smallSendBasePtr;
-    private nint _sendPtr;
 
     // Gather send: one SENDMSG covers up to MaxGatherSegments pipe segments. A 118 KB static file arrives as
     // ~29 segments of 4 KB; sending them one SEND + CQE at a time costs ~29 IO-loop round trips per response.
@@ -967,42 +963,16 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     /// <summary>Describes one send for as much of <paramref name="data"/> as fits. Returns its length in bytes.</summary>
     private int PrepareSend(in ReadOnlySequence<byte> data, out bool gather)
     {
-        gather = !data.IsSingleSegment || data.First.Length > SmallSendBufferSize;
+        gather = !data.IsSingleSegment;
         if (gather)
             return PrepareGather(data);
 
-        // Typical small response (plaintext/JSON): copy into the per-connection scratch buffer.
-        PrepareSendSlice(data.First);
-        return data.First.Length;
-    }
-
-    /// <summary>Pins a slice for SEND and records diagnostic counters. IO-loop thread only.</summary>
-    private unsafe void PrepareSendSlice(ReadOnlyMemory<byte> slice)
-    {
-        if (slice.Length <= SmallSendBufferSize)
-        {
-            EnsureSmallSendBuffer();
-            slice.Span.CopyTo(_smallSendBuffer);
-            _sendPtr = _smallSendBasePtr;
-            return;
-        }
-
-        _sendHandle = slice.Pin();
-        _sendPtr = (nint)_sendHandle.Pointer;
-        _sendPinByteLen = slice.Length;
-        _sendPinStartTs = SendDiagnostics.OnPinStart(slice.Length);
-    }
-
-    private unsafe void EnsureSmallSendBuffer()
-    {
-        if (_smallSendBuffer != null)
-            return;
-
-        _smallSendBuffer = GC.AllocateUninitializedArray<byte>(
-            SmallSendBufferSize,
-            pinned: true);
-        fixed (byte* pointer = _smallSendBuffer)
-            _smallSendBasePtr = (nint)pointer;
+        // The pool's blocks are pinned for good, so this costs nothing.
+        ReadOnlyMemory<byte> memory = data.First;
+        _sendHandle = memory.Pin();
+        _sendPinByteLen = memory.Length;
+        _sendPinStartTs = SendDiagnostics.OnPinStart(memory.Length);
+        return memory.Length;
     }
 
     /// <summary>
@@ -1077,7 +1047,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
 
         sqe->Opcode = IoUringConstants.IORING_OP_SEND;
         SetSqeFd(sqe);
-        sqe->AddrOrSpliceOffIn = (ulong)_sendPtr;
+        sqe->AddrOrSpliceOffIn = (ulong)_sendHandle.Pointer;
         sqe->Len = (uint)length;
         sqe->OpFlags = IoUringConstants.MSG_NOSIGNAL;
         sqe->IoPrio = 0;
@@ -1101,7 +1071,6 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
             _gatherPins.Clear();
         }
         _sendHandle = default;
-        _sendPtr = nint.Zero;
         _sendPinStartTs = 0;
         _sendPinByteLen = 0;
     }

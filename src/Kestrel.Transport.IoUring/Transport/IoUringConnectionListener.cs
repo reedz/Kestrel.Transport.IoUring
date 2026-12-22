@@ -66,8 +66,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     private readonly MemoryHandle _eventFdWriteHandle;
 
     // setsockopt value buffer (pinned for P/Invoke).
-    private readonly int[] _sockOptBuf;
-    private readonly MemoryHandle _sockOptHandle;
 
     // Provided buffer ring for multishot recv — kernel picks buffers from this pool.
     private ProvidedBufferRing? _bufferRing;
@@ -242,9 +240,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             _eventFdWriteHandle = _eventFdWriteBuf.AsMemory().Pin();
 
             // Pinned buffer for setsockopt value (TCP_NODELAY = 1).
-            _sockOptBuf = GC.AllocateUninitializedArray<int>(1, pinned: true);
-            _sockOptBuf[0] = 1;
-            _sockOptHandle = _sockOptBuf.AsMemory().Pin();
             _sendRetryState = new(WakeIoLoop);
             _acceptRetryTimer = new Timer(
                 static state =>
@@ -283,7 +278,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             _unregisterRetryTimer?.Dispose();
             _recvRetryTimer?.Dispose();
             _acceptRetryTimer?.Dispose();
-            _sockOptHandle.Dispose();
             _eventFdWriteHandle.Dispose();
             _eventFdReadHandle.Dispose();
             if (_eventFd >= 0)
@@ -305,10 +299,10 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         if (reusePort)
         {
             _listenSocket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            SetSocketOption(_listenSocket, IoUringConstants.SOL_SOCKET, IoUringConstants.SO_REUSEPORT);
+            EnableSocketOption(_listenSocket, IoUringConstants.SOL_SOCKET, IoUringConstants.SO_REUSEPORT);
         }
 
-        BindAndListen(_listenSocket, EndPoint, listenBacklog);
+        BindAndListen(_listenSocket, EndPoint, listenBacklog, _options.NoDelay);
         EndPoint = _listenSocket.LocalEndPoint ?? EndPoint;
     }
 
@@ -317,8 +311,10 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     /// <see cref="AddressInUseException"/> Kestrel's address binder expects (it produces its standard "address
     /// already in use" error and tolerates it for localhost dual binding).
     /// </summary>
-    internal static void BindAndListen(Socket socket, EndPoint endPoint, int listenBacklog)
+    internal static void BindAndListen(Socket socket, EndPoint endPoint, int listenBacklog, bool noDelay)
     {
+        // Accepted sockets inherit it.
+        socket.NoDelay = noDelay;
         if (socket.AddressFamily == AddressFamily.InterNetworkV6)
             socket.DualMode = true;
 
@@ -652,40 +648,12 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         _sendRetryState.RequestSendRetry(connectionId, generation);
     }
 
-    /// <summary>Sets TCP_NODELAY on a socket fd to disable Nagle's algorithm.</summary>
-    private unsafe bool SetTcpNoDelay(int socketFd)
+    /// <summary>Switches on a socket option that <see cref="Socket"/> has no name for.</summary>
+    private static unsafe void EnableSocketOption(Socket socket, int level, int optname)
     {
-        return Libc.setsockopt(socketFd,
-            IoUringConstants.IPPROTO_TCP,
-            IoUringConstants.TCP_NODELAY,
-            (nint)Unsafe.AsPointer(ref _sockOptBuf[0]),
-            sizeof(int)) == 0;
-    }
-
-    private static (EndPoint? Remote, EndPoint? Local) GetSocketEndpoints(int socketFd)
-    {
-        try
-        {
-            using var handle = new SafeSocketHandle((nint)socketFd, ownsHandle: false);
-            using var socket = new Socket(handle);
-            return (socket.RemoteEndPoint, socket.LocalEndPoint);
-        }
-        catch (SocketException)
-        {
-            return (null, null);
-        }
-    }
-
-    /// <summary>Sets a socket option on a managed Socket using raw setsockopt.</summary>
-    private unsafe void SetSocketOption(Socket socket, int level, int optname)
-    {
-        int fd = (int)socket.SafeHandle.DangerousGetHandle();
-        if (Libc.setsockopt(fd, level, optname,
-            (nint)Unsafe.AsPointer(ref _sockOptBuf[0]),
-            sizeof(int)) < 0)
-        {
+        int on = 1;
+        if (Libc.setsockopt((int)socket.SafeHandle.DangerousGetHandle(), level, optname, (nint)(&on), sizeof(int)) < 0)
             throw new SocketException(Marshal.GetLastPInvokeError());
-        }
     }
 
     private void RunIoLoop()
@@ -1755,12 +1723,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 return;
             }
 
-            // SocketTransportOptions.NoDelay (default true). Accepted sockets otherwise inherit the listening
-            // socket's setting, which is Nagle on.
-            if (_options.NoDelay && !SetTcpNoDelay(socketFd))
-                throw IoUringConnection.ToException(Marshal.GetLastPInvokeError());
-
-            var (remoteEndPoint, localEndPoint) = GetSocketEndpoints(socketFd);
             if (_ring.HasRegisteredFiles)
                 fileIndex = _ring.RegisterFd(socketFd);
             var created = new IoUringConnection(
@@ -1768,8 +1730,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 socketFd,
                 fileIndex,
                 _ring,
-                remoteEndPoint,
-                localEndPoint ?? EndPoint,
+                Libc.GetPeerEndPoint(socketFd),
+                Libc.GetLocalEndPoint(socketFd) ?? EndPoint,
                 _receiveBufferSize,
                 _pipeScheduler!,
                 _applicationScheduler,
@@ -2204,7 +2166,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         {
             RunDisposeCleanupStep("eventfd read handle dispose", _eventFdReadHandle.Dispose);
             RunDisposeCleanupStep("eventfd write handle dispose", _eventFdWriteHandle.Dispose);
-            RunDisposeCleanupStep("socket option handle dispose", _sockOptHandle.Dispose);
             RunDisposeCleanupStep("buffer ring cleanup", () => _bufferRing?.DisposeAfterRingClosed());
             await RunDisposeCleanupStepAsync("eventfd close", CloseEventFdAsync).ConfigureAwait(false);
         }

@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using FluentAssertions;
 using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Connections.Features;
 using Xunit;
 using static Kestrel.Transport.IoUring.Tests.Conformance.TransportHarness;
 
@@ -15,6 +16,32 @@ namespace Kestrel.Transport.IoUring.Tests.Conformance;
 public class ConnectionLifecycleTests
 {
     private static readonly byte[] Data = new byte[1000];
+
+    [Theory, MemberData(nameof(All), MemberType = typeof(TransportHarness))]
+    public async Task EndPoints_AreThoseOfTheConnection(TransportKind kind)
+    {
+        if (Skips(kind)) return;
+        IPAddress mapped = IPAddress.Loopback.MapToIPv6();
+        foreach (var (bound, target, expected) in new[]
+        {
+            (IPAddress.Loopback, IPAddress.Loopback, IPAddress.Loopback),
+            (IPAddress.Any, IPAddress.Loopback, IPAddress.Loopback),
+            (IPAddress.IPv6Loopback, IPAddress.IPv6Loopback, IPAddress.IPv6Loopback),
+            (IPAddress.IPv6Any, IPAddress.IPv6Loopback, IPAddress.IPv6Loopback),
+            (IPAddress.IPv6Any, IPAddress.Loopback, mapped),
+        })
+        {
+            await using var t = await StartAsync(kind, address: bound);
+            int port = ((IPEndPoint)t.Listener.EndPoint).Port;
+            using var client = new Socket(target.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            await client.ConnectAsync(target, port);
+            await using ConnectionContext server = await t.AcceptAsync();
+
+            server.LocalEndPoint.Should().Be(new IPEndPoint(expected, port));
+            server.RemoteEndPoint.Should().Be(new IPEndPoint(expected, ((IPEndPoint)client.LocalEndPoint!).Port));
+            server.Features.Get<IConnectionSocketFeature>()!.Socket.NoDelay.Should().BeTrue();
+        }
+    }
 
     // ── Receiving ──
 
