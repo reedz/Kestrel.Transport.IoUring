@@ -167,17 +167,17 @@ sudo install -m 0755 wrk /usr/local/bin/wrk2
 ## Run
 
 ```bash
-dotnet run -c Release \
-  --project benchmarks/Kestrel.Transport.IoUring.Benchmarks \
-  -- quick \
-  --trials 5 \
-  --duration 5 \
-  --latency-duration 10 \
-  --latency-rate 2400 \
-  --output benchmark-results.csv
+dotnet run -c Release -f net11.0 --project benchmarks/Kestrel.Transport.IoUring.Benchmarks -- \
+  compare --arms sockets,iouring --pairs 12 --server-cpus 0-3 --client-cpus 8-15 --client-threads 8
 ```
 
-The command exits with code 2 when the matrix gate fails. It writes maximum
-throughput samples to `benchmark-results.csv`, matched-load samples to
-`benchmark-results.latency.csv`, and full native output to
-`benchmark-results.wrk.txt`.
+* An arm is `sockets` or `iouring`, optionally with variants: `iouring+inline+defer+rings4`. The baseline comes first.
+* One pair is both arms back to back in random order. Every sample gets a fresh server process, pinned before it starts, that
+  reports which transport, how many rings and which kernel flags it really uses; a mismatch fails the sample.
+* A cell reports the geometric mean of its paired ratios with one-sided 95% bounds: `faster` (lower bound at least 1), `not
+  slower` (at least 0.98), `SLOWER` (upper bound below 0.98) or `inconclusive`. `--latency-load 0.7` adds the p99 of both arms at 70% of
+  what the slower one reached, with `wrk2`.
+* PASS needs every cell to be at least `not slower` and the geometric mean of all cells to be above 1. Any failed sample or request
+  error fails its cell. Exit codes: 0 pass, 2 fail, 3 inconclusive. Every sample, failed ones included, is appended to `--output`.
+* `client` is the load generator's CPU use. Near 100% it is the bottleneck, and the ratio says little about the server.
+* Comparing `sockets` with itself (`--arms sockets,sockets+again`) shows the noise of a machine and how many pairs it needs.

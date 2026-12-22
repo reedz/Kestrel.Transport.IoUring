@@ -104,6 +104,8 @@ public class ChaosTests
             await Task.WhenAll(servers).WaitAsync(TimeSpan.FromSeconds(60));
             stopAccepting.Cancel();
             await acceptLoop.WaitAsync(Limit);
+            // And the ones accepted while waiting.
+            await Task.WhenAll(servers).WaitAsync(TimeSpan.FromSeconds(60));
             nextId.Should().BeGreaterThan(0);
         }
         catch (Exception ex)

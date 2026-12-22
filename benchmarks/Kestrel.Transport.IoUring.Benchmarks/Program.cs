@@ -1,19 +1,21 @@
 using Kestrel.Transport.IoUring.Benchmarks;
 
-if (args.Length > 0 && args[0] == "quick")
+switch (args)
 {
-    await QuickBench.RunAsync(args[1..]);
-    return;
+    case ["compare", ..]:
+        return await Compare.RunAsync(args[1..]);
+    case ["server", var arm, var port, var tls]:
+        await BenchServer.RunAsync(arm, int.Parse(port), bool.Parse(tls));
+        return 0;
+    case ["micro", ..]:
+        BenchmarkDotNet.Running.BenchmarkRunner.Run<HttpBenchmark>();
+        return 0;
+    default:
+        Console.Error.WriteLine("""
+            compare [--arms sockets,iouring] [--pairs 12] [--duration 8] [--warmup 5] [--latency-load 0.7] [--workloads a,b]
+                    [--server-cpus 0-3] [--client-cpus 4-7] [--client-threads 4] [--output results.jsonl] [--seed n]
+            server <arm> <port> <tls>
+            micro
+            """);
+        return 1;
 }
-
-if (args.Length == 5 && args[0] == "server")
-{
-    await QuickBench.RunServerAsync(
-        args[1],
-        int.Parse(args[2]),
-        int.Parse(args[3]),
-        int.Parse(args[4]));
-    return;
-}
-
-BenchmarkDotNet.Running.BenchmarkRunner.Run<HttpBenchmark>();

@@ -1,0 +1,146 @@
+using System.Net;
+using System.Runtime;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using Kestrel.Transport.IoUring.Transport;
+using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+
+namespace Kestrel.Transport.IoUring.Benchmarks;
+
+/// <summary>What a server process reports about itself once it is ready, so that a run can prove what it measured.</summary>
+public sealed record ServerInfo(string Transport, int Rings, uint SetupFlags, bool BufferRing, string Runtime, bool ServerGc, int Processors);
+
+/// <summary>The server under test: one endpoint, one transport, the same application for all of them.</summary>
+public static class BenchServer
+{
+    internal const string ReadyPrefix = "READY ";
+
+    /// <summary>
+    /// Transport arms: <c>sockets</c>, <c>iouring</c> (the library's defaults) and variants separated by '+', for example
+    /// <c>iouring+inline+defer+rings2</c>.
+    /// </summary>
+    public static async Task RunAsync(string arm, int port, bool tls)
+    {
+        string[] parts = arm.Split('+');
+        WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseKestrelHttpsConfiguration();
+        builder.WebHost.ConfigureKestrel(options =>
+        {
+            options.AddServerHeader = false;
+            options.Limits.MaxRequestBodySize = null;
+            options.Listen(IPAddress.Loopback, port, listen =>
+            {
+                listen.Protocols = tls ? HttpProtocols.Http1AndHttp2 : HttpProtocols.Http1;
+                if (tls)
+                    listen.UseHttps(CreateCertificate());
+            });
+        });
+        switch (parts[0])
+        {
+            case "sockets":
+                if (parts.Skip(1).Any(static variant => variant != "again"))
+                    throw new ArgumentException($"Sockets have no variants but 'again', which only names a second arm: '{arm}'.");
+                break;
+            case "iouring":
+                builder.WebHost.UseIoUring(options =>
+                {
+                    options.RequireIoUring = true;
+                    foreach (string variant in parts.Skip(1))
+                        Apply(options, variant);
+                });
+                break;
+            default:
+                throw new ArgumentException($"Unknown transport '{arm}'.");
+        }
+
+        WebApplication app = builder.Build();
+        app.Run(HandleAsync);
+        await app.StartAsync();
+        IoUringBindingInfo? binding = app.Services.GetServices<IConnectionListenerFactory>()
+            .OfType<IoUringTransportFactory>().SingleOrDefault()?.Bindings.Single();
+        var info = new ServerInfo(
+            binding is { Mode: IoUringBindingMode.IoUring } ? "iouring" : "sockets",
+            binding?.RingCount ?? 0,
+            binding?.SetupFlags ?? 0,
+            binding?.UsesProvidedBufferRing ?? false,
+            Environment.Version.ToString(),
+            GCSettings.IsServerGC,
+            Environment.ProcessorCount);
+        Console.WriteLine(ReadyPrefix + JsonSerializer.Serialize(info));
+        await app.WaitForShutdownAsync();
+    }
+
+    private static void Apply(IoUringTransportOptions options, string variant)
+    {
+        switch (variant)
+        {
+            case "inline": options.UnsafeInlineScheduling = true; break;
+            case "threadpool": options.UnsafeInlineScheduling = false; break;
+            case "defer": options.EnableSingleIssuer = options.EnableDeferTaskRun = true; break;
+            case "files": options.EnableRegisteredFiles = true; break;
+            case "sqpoll": options.EnableSqPoll = true; break;
+            case var _ when variant.StartsWith("rings", StringComparison.Ordinal): options.ThreadCount = int.Parse(variant[5..]); break;
+            case var _ when variant.StartsWith("recv", StringComparison.Ordinal): options.ReceiveBufferSize = int.Parse(variant[4..]); break;
+            default: throw new ArgumentException($"Unknown variant '{variant}'.");
+        }
+    }
+
+    private static readonly byte[] s_plaintext = "Hello, World!"u8.ToArray();
+    private static readonly byte[] s_large = new byte[118_047];
+
+    private static async Task HandleAsync(HttpContext context)
+    {
+        HttpResponse response = context.Response;
+        switch (context.Request.Path.Value)
+        {
+            case "/plaintext":
+                response.ContentType = "text/plain";
+                response.ContentLength = s_plaintext.Length;
+                await response.Body.WriteAsync(s_plaintext);
+                break;
+            case "/json":
+                response.ContentType = "application/json";
+                await using (var writer = new Utf8JsonWriter(response.BodyWriter))
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("message", "Hello, World!");
+                    writer.WriteEndObject();
+                }
+                break;
+            case "/async":
+                // Leaves the thread that read the request, as a handler waiting for a database does.
+                await Task.Yield();
+                response.ContentLength = s_plaintext.Length;
+                await response.Body.WriteAsync(s_plaintext);
+                break;
+            case "/large":
+                response.ContentLength = s_large.Length;
+                await response.Body.WriteAsync(s_large);
+                break;
+            case "/upload":
+                while (true)
+                {
+                    var read = await context.Request.BodyReader.ReadAsync();
+                    context.Request.BodyReader.AdvanceTo(read.Buffer.End);
+                    if (read.IsCompleted)
+                        break;
+                }
+                response.ContentLength = 0;
+                break;
+            default:
+                response.StatusCode = StatusCodes.Status404NotFound;
+                break;
+        }
+    }
+
+    private static X509Certificate2 CreateCertificate()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
+        using X509Certificate2 certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), null);
+    }
+}

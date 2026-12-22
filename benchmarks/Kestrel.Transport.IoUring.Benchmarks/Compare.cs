@@ -1,0 +1,276 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Kestrel.Transport.IoUring.Benchmarks;
+
+/// <summary>
+/// Compares transports under load, pair by pair. One pair is both arms back to back in random order, each against a fresh
+/// server process that was pinned before it started. A sample that fails is recorded and fails its cell; nothing is dropped.
+/// The verdict for a cell is a statement with 95% confidence, or "inconclusive".
+/// </summary>
+public static partial class Compare
+{
+    private sealed record Workload(string Name, string Path, int Connections, bool Tls = false, string? Script = null, bool Close = false);
+
+    private sealed record Sample(
+        int Pair, string Arm, string Workload, double Rps, double P50Ms, double P99Ms, double ServerCpuUs, double ServerCores,
+        double ClientCores, double RssMb, long Errors, string Server, string? Failure);
+
+    private static readonly Workload[] s_workloads =
+    [
+        new("plaintext-16", "/plaintext", 16),
+        new("plaintext-64", "/plaintext", 64),
+        new("plaintext-256", "/plaintext", 256),
+        new("json-64", "/json", 64),
+        new("async-64", "/async", 64),
+        new("churn-64", "/plaintext", 64, Close: true),
+        new("large-64", "/large", 64),
+        new("upload-32", "/upload", 32, Script: "wrk.method = 'POST'\nwrk.body = string.rep('x', 65536)\n"),
+        new("tls-16", "/plaintext", 16, Tls: true),
+        new("tls-64", "/plaintext", 64, Tls: true),
+        new("tls-large-32", "/large", 32, Tls: true),
+    ];
+
+    private const double NonInferior = 0.98;
+
+    public static async Task<int> RunAsync(string[] args)
+    {
+        string Get(string name, string fallback)
+        {
+            int i = Array.IndexOf(args, name);
+            return i >= 0 && i + 1 < args.Length ? args[i + 1] : fallback;
+        }
+
+        string[] arms = Get("--arms", "sockets,iouring").Split(',');
+        int pairs = int.Parse(Get("--pairs", "12"));
+        int seconds = int.Parse(Get("--duration", "8"));
+        int warmup = int.Parse(Get("--warmup", "5"));
+        // Matched-load latency: both arms at this share of what the slower one reached. 0 skips it.
+        double load = double.Parse(Get("--latency-load", "0"), CultureInfo.InvariantCulture);
+        string serverCpus = Get("--server-cpus", "0");
+        string clientCpus = Get("--client-cpus", "1");
+        int clientThreads = int.Parse(Get("--client-threads", "1"));
+        string output = Get("--output", "benchmark-results.jsonl");
+        string? only = Get("--workloads", "") is { Length: > 0 } list ? list : null;
+        Workload[] workloads = only is null
+            ? s_workloads
+            : only.Split(',').Select(name => s_workloads.Single(w => w.Name == name)).ToArray();
+        if (arms.Length != 2)
+            throw new ArgumentException("--arms takes exactly two arms, the baseline first.");
+
+        int seed = int.Parse(Get("--seed", Random.Shared.Next().ToString(CultureInfo.InvariantCulture)));
+        var random = new Random(seed);
+        Console.WriteLine($"{arms[1]} vs {arms[0]}: {pairs} pairs of {seconds}s after {warmup}s warm-up, server CPUs {serverCpus}, " +
+            $"client CPUs {clientCpus} ({clientThreads} threads), seed {seed}");
+        await using var log = new StreamWriter(output, append: true) { AutoFlush = true };
+        var context = new RunContext(serverCpus, clientCpus, clientThreads, warmup, seconds);
+        var ratios = new Dictionary<string, List<double>>();
+        bool allPass = true, anyFail = false;
+        Console.WriteLine($"{"workload",-14} {"rps " + arms[0],12} {"rps " + arms[1],12}  {"ratio",6} {"95% bounds",15}  {"CPU/request",11}  {"client",6}  verdict");
+        foreach (Workload workload in workloads)
+        {
+            var samples = new List<Sample>();
+            for (int pair = 0; pair < pairs; pair++)
+            {
+                foreach (string arm in random.Next(2) == 0 ? arms : [arms[1], arms[0]])
+                {
+                    Sample sample = await MeasureAsync(context, pair, arm, workload, rate: null);
+                    samples.Add(sample);
+                    await log.WriteLineAsync(JsonSerializer.Serialize(sample));
+                }
+            }
+
+            string[] failures = samples.Where(s => s.Failure != null || s.Errors > 0).Select(s => $"{s.Arm}: {s.Failure ?? $"{s.Errors} errors"}").ToArray();
+            if (failures.Length > 0)
+            {
+                Console.WriteLine($"{workload.Name,-14} FAIL: {failures.Length} of {samples.Count} samples failed, first {failures[0]}");
+                anyFail = true;
+                continue;
+            }
+
+            double[] PairRatios(Func<Sample, double> value) => samples.GroupBy(s => s.Pair)
+                .Select(p => value(p.Single(s => s.Arm == arms[1])) / value(p.Single(s => s.Arm == arms[0]))).ToArray();
+            double Median(string arm, Func<Sample, double> value) => samples.Where(s => s.Arm == arm).Select(value).Order().ElementAt(pairs / 2);
+            double[] rps = PairRatios(static s => s.Rps);
+            ratios[workload.Name] = [.. rps];
+            RatioEstimate estimate = RatioEstimate.FromRatios(rps);
+            RatioEstimate cpu = RatioEstimate.FromRatios(PairRatios(static s => s.ServerCpuUs));
+            string verdict = estimate.Lower >= 1 ? "faster" : estimate.Lower >= NonInferior ? "not slower" : estimate.Upper < NonInferior ? "SLOWER" : "inconclusive";
+            allPass &= estimate.Lower >= NonInferior;
+            anyFail |= verdict == "SLOWER";
+            double client = samples.Max(s => s.ClientCores) / clientThreads;
+            string latency = "";
+            if (load > 0)
+                latency = await CompareLatencyAsync(context, arms, workload, samples, load, pairs, random, log);
+            Console.WriteLine($"{workload.Name,-14} {Median(arms[0], static s => s.Rps),12:N0} {Median(arms[1], static s => s.Rps),12:N0}  {estimate.Ratio,6:F3} " +
+                $"[{estimate.Lower:F3}, {estimate.Upper:F3}]  {cpu.Ratio,11:F3}  {client,6:P0}  {verdict}{(client > 0.95 ? " (client saturated)" : "")}{latency}");
+        }
+
+        if (ratios.Count > 1)
+        {
+            RatioEstimate overall = RatioEstimate.Combine([.. ratios.Values]);
+            Console.WriteLine($"{"geometric mean",-14} {"",12} {"",12}  {overall.Ratio,6:F3} [{overall.Lower:F3}, {overall.Upper:F3}]");
+            allPass &= overall.Lower > 1;
+        }
+        Console.WriteLine(anyFail ? "RESULT: FAIL" : allPass ? "RESULT: PASS" : "RESULT: INCONCLUSIVE");
+        return anyFail ? 2 : allPass ? 0 : 3;
+    }
+
+    private sealed record RunContext(string ServerCpus, string ClientCpus, int ClientThreads, int Warmup, int Seconds);
+
+    private static async Task<string> CompareLatencyAsync(
+        RunContext context, string[] arms, Workload workload, List<Sample> samples, double load, int pairs, Random random, StreamWriter log)
+    {
+        // wrk2 calibrates for ten seconds before it records anything.
+        RunContext longer = context with { Seconds = Math.Max(context.Seconds, 20) };
+        int rate = (int)(load * arms.Min(arm => samples.Where(s => s.Arm == arm).Average(s => s.Rps)));
+        var ratios = new List<double>();
+        for (int pair = 0; pair < Math.Max(3, pairs / 3); pair++)
+        {
+            var p99 = new Dictionary<string, double>();
+            foreach (string arm in random.Next(2) == 0 ? arms : [arms[1], arms[0]])
+            {
+                Sample sample = await MeasureAsync(longer, pair, arm, workload, rate);
+                await log.WriteLineAsync(JsonSerializer.Serialize(sample with { Workload = $"{workload.Name}@{rate}" }));
+                if (sample.Failure != null || sample.Errors > 0 || sample.Rps < rate * 0.98)
+                    return $"; p99 at {rate:N0}/s: {arm} did not sustain it";
+                p99[arm] = sample.P99Ms;
+            }
+            ratios.Add(p99[arms[1]] / p99[arms[0]]);
+        }
+
+        RatioEstimate estimate = RatioEstimate.FromRatios(ratios);
+        return $"; p99 at {rate:N0}/s: {estimate.Ratio:F2} [{estimate.Lower:F2}, {estimate.Upper:F2}]";
+    }
+
+    private static int s_port = 20_000;
+
+    private static async Task<Sample> MeasureAsync(RunContext context, int pair, string arm, Workload workload, int? rate)
+    {
+        string server = "";
+        try
+        {
+            int port = s_port = s_port >= 29_000 ? 20_000 : s_port + 1;
+            using Process process = Start("taskset", ["-c", context.ServerCpus, Environment.ProcessPath!, .. EntryPoint(), "server", arm, $"{port}", $"{workload.Tls}"]);
+            try
+            {
+                server = await ReadyAsync(process);
+                ServerInfo info = JsonSerializer.Deserialize<ServerInfo>(server)!;
+                if (info.Transport != arm.Split('+')[0])
+                    throw new InvalidOperationException($"the server uses {info.Transport}");
+
+                await LoadAsync(context, workload, port, context.Warmup, rate: null);
+                TimeSpan cpuBefore = process.TotalProcessorTime;
+                long started = Stopwatch.GetTimestamp();
+                (string text, TimeSpan clientCpu) = await LoadAsync(context, workload, port, context.Seconds, rate);
+                double elapsed = Stopwatch.GetElapsedTime(started).TotalSeconds;
+                process.Refresh();
+                double serverCpu = (process.TotalProcessorTime - cpuBefore).TotalSeconds;
+                double requests = double.Parse(RequestsRegex().Match(text).Groups[1].Value, CultureInfo.InvariantCulture);
+                long errors = ErrorsRegex().Matches(text).Sum(m => long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture));
+                return new(pair, arm, workload.Name, double.Parse(RpsRegex().Match(text).Groups[1].Value, CultureInfo.InvariantCulture),
+                    Percentile(text, "50"), Percentile(text, "99"), serverCpu / requests * 1e6, serverCpu / elapsed,
+                    clientCpu.TotalSeconds / elapsed, process.WorkingSet64 / 1048576.0, errors, server, Failure: null);
+            }
+            finally
+            {
+                process.Kill();
+                await process.WaitForExitAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            return new(pair, arm, workload.Name, 0, 0, 0, 0, 0, 0, 0, 0, server, $"{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    // When started through "dotnet x.dll" the entry point is that assembly; an apphost needs no argument.
+    private static string[] EntryPoint() =>
+        Path.GetFileNameWithoutExtension(Environment.ProcessPath) == "dotnet" ? [typeof(Compare).Assembly.Location] : [];
+
+    private static async Task<string> ReadyAsync(Process process)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (await process.StandardOutput.ReadLineAsync(timeout.Token) is { } line)
+        {
+            if (line.StartsWith(BenchServer.ReadyPrefix, StringComparison.Ordinal))
+                return line[BenchServer.ReadyPrefix.Length..];
+        }
+        throw new InvalidOperationException("the server exited before it was ready");
+    }
+
+    private static async Task<(string Output, TimeSpan Cpu)> LoadAsync(RunContext context, Workload workload, int port, int seconds, int? rate)
+    {
+        List<string> arguments =
+        [
+            "-c", context.ClientCpus, rate is null ? "wrk" : "wrk2", $"-t{context.ClientThreads}", $"-c{workload.Connections}", $"-d{seconds}s", "--latency",
+        ];
+        if (rate is { } r)
+            arguments.Add($"-R{r}");
+        if (workload.Close)
+            arguments.AddRange(["-H", "Connection: close"]);
+        string? script = null;
+        if (workload.Script != null)
+        {
+            script = Path.GetTempFileName();
+            await File.WriteAllTextAsync(script, workload.Script);
+            arguments.AddRange(["-s", script]);
+        }
+        arguments.Add($"{(workload.Tls ? "https" : "http")}://127.0.0.1:{port}{workload.Path}");
+        try
+        {
+            TimeSpan before = ReapedChildrenCpu();
+            using Process process = Start("taskset", arguments);
+            string text = await process.StandardOutput.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException($"the load generator exited with code {process.ExitCode}: {await process.StandardError.ReadToEndAsync()}");
+            return (text, ReapedChildrenCpu() - before);
+        }
+        finally
+        {
+            if (script != null)
+                File.Delete(script);
+        }
+    }
+
+    /// <summary>CPU time of the child processes that have ended. The load generator is the only one that does while it runs.</summary>
+    private static unsafe TimeSpan ReapedChildrenCpu()
+    {
+        const int RusageChildren = -1;
+        long* usage = stackalloc long[18]; // struct rusage: user and system time as (seconds, microseconds), then counters
+        if (getrusage(RusageChildren, usage) != 0)
+            throw new InvalidOperationException("getrusage failed");
+        return TimeSpan.FromSeconds(usage[0] + usage[2]) + TimeSpan.FromMicroseconds(usage[1] + usage[3]);
+    }
+
+    [DllImport("libc")]
+    private static extern unsafe int getrusage(int who, long* usage);
+
+    private static Process Start(string file, IEnumerable<string> arguments)
+    {
+        var info = new ProcessStartInfo(file) { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (string argument in arguments)
+            info.ArgumentList.Add(argument);
+        return Process.Start(info)!;
+    }
+
+    private static double Percentile(string text, string percentile)
+    {
+        Match match = Regex.Match(text, $@"^\s*{percentile}(?:\.000)?%\s+([\d.]+)(us|ms|s|m)\s*$", RegexOptions.Multiline);
+        double value = double.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+        return match.Groups[2].Value switch { "us" => value / 1000, "ms" => value, "s" => value * 1000, _ => value * 60_000 };
+    }
+
+    [GeneratedRegex(@"Requests/sec:\s+([\d.]+)")]
+    private static partial Regex RpsRegex();
+
+    [GeneratedRegex(@"(\d+) requests in")]
+    private static partial Regex RequestsRegex();
+
+    [GeneratedRegex(@"(?:connect|read|write|timeout|Non-2xx or 3xx responses:) (\d+)")]
+    private static partial Regex ErrorsRegex();
+}
