@@ -10,7 +10,8 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 namespace Kestrel.Transport.IoUring.Benchmarks;
 
 /// <summary>What a server process reports about itself once it is ready, so that a run can prove what it measured.</summary>
-public sealed record ServerInfo(string Transport, int Rings, uint SetupFlags, bool BufferRing, string Runtime, bool ServerGc, int Processors);
+public sealed record ServerInfo(
+    string Transport, int Rings, uint SetupFlags, bool BufferRing, bool RegisteredFiles, string Runtime, bool ServerGc, int Processors);
 
 /// <summary>The server under test: one endpoint, one transport, the same application for all of them.</summary>
 public static class BenchServer
@@ -104,11 +105,20 @@ public static class BenchServer
             binding?.RingCount ?? 0,
             binding?.SetupFlags ?? 0,
             binding?.UsesProvidedBufferRing ?? false,
+            RingsHaveFiles(),
             Environment.Version.ToString(),
             GCSettings.IsServerGC,
             Environment.ProcessorCount);
         Console.WriteLine(ReadyPrefix + JsonSerializer.Serialize(info));
         await app.WaitForShutdownAsync();
+    }
+
+    /// <summary>Whether every ring has a table of registered files. The transport goes on without if the kernel refuses it.</summary>
+    private static bool RingsHaveFiles()
+    {
+        string[] rings = [.. Directory.GetFiles("/proc/self/fd").Where(static fd => File.ResolveLinkTarget(fd, false)?.Name.Contains("[io_uring]") == true)];
+        return rings.Length > 0 && rings.All(static fd => File.ReadLines($"/proc/self/fdinfo/{Path.GetFileName(fd)}")
+            .Any(static line => line.StartsWith("UserFiles:", StringComparison.Ordinal) && line.Split('\t', ':')[^1].Trim() != "0"));
     }
 
     private static void Apply(IoUringTransportOptions options, string variant)

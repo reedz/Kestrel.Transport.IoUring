@@ -1,5 +1,7 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.Net;
 using System.Net.Security;
@@ -13,14 +15,37 @@ namespace Kestrel.Transport.IoUring.Benchmarks;
 
 /// <summary>
 /// Hours of mixed traffic against a real server process: HTTP/1.1, HTTP/2, TLS and WebSockets with every byte checked, beside clients
-/// that reset, stall and send halves of requests. After every round all clients leave, and the server has to be back where it
-/// started: no connection, no additional descriptor, no growing memory. Every tenth round stops the server under load.
+/// that reset, stall and send halves of requests. Every exchange has its own content, so bytes of another one are noticed. After
+/// every round all clients leave, and the server has to be back where it started: no connection, no additional descriptor, nothing
+/// waiting in the transport, no growing memory. Every tenth round (<c>--restart-every</c>; 0: never, to find slow leaks) stops the
+/// server under load.
 /// </summary>
 public static class Soak
 {
-    private sealed record Stats(int Connections, int Descriptors, int Threads, long WorkingSetMb, long HeapMb, long Requests);
+    private sealed record Stats(
+        int Connections, int Descriptors, int Threads, long WorkingSetMb, long HeapMb, long Requests, Dictionary<string, long> Transport)
+    {
+        /// <summary>What the transport still holds, apart from the connection that asks, and what must not happen at all.</summary>
+        public string? TransportResidue
+        {
+            get
+            {
+                string[] watched =
+                [
+                    "iouring.connections", "iouring.receive.waiting", "iouring.receive.retries", "iouring.receive.aborts",
+                    "iouring.connections.rejected", "iouring.rings.quarantined",
+                ];
+                string[] residue = [.. watched.Where(name => Transport.GetValueOrDefault(name) > (name == "iouring.connections" ? 1 : 0))
+                    .Select(name => $"{name}={Transport[name]}")];
+                return residue.Length == 0 ? null : string.Join(", ", residue);
+            }
+        }
+    }
 
+    private static readonly TimeSpan s_patience = TimeSpan.FromSeconds(60);
     private static readonly ConcurrentQueue<string> s_failures = new();
+    private static readonly long[] s_checkedByKind = new long[Kinds];
+    private const int Kinds = 6;
     private static long s_checked;
     private static volatile bool s_stopping;
 
@@ -36,52 +61,63 @@ public static class Soak
         var duration = TimeSpan.FromMinutes(double.Parse(Get("--minutes", "60"), CultureInfo.InvariantCulture));
         int roundSeconds = int.Parse(Get("--round", "60"));
         int clients = int.Parse(Get("--clients", "24"));
+        int restartEvery = int.Parse(Get("--restart-every", "10"));
         int port = int.Parse(Get("--port", "19000"));
         string host = Get("--host", "127.0.0.1");
         string? cpus = Get("--server-cpus", "") is { Length: > 0 } list ? list : null;
 
-        Process server = await StartServerAsync(arm, port, cpus);
+        if (roundSeconds < 4 || clients < 8 || duration <= TimeSpan.Zero)
+            throw new ArgumentException("At least 8 clients, one of each kind, and rounds of 4 seconds.");
+
+        Server server = await StartServerAsync(arm, port, cpus);
         long started = Stopwatch.GetTimestamp();
         Stats? baseline = null;
-        int round = 0;
+        int round = 0, roundsSinceStart = 0;
         try
         {
             while (Stopwatch.GetElapsedTime(started) < duration && s_failures.IsEmpty)
             {
                 round++;
+                roundsSinceStart++;
                 s_stopping = false;
+                Array.Clear(s_checkedByKind);
                 using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(roundSeconds));
                 Task[] load = [.. Enumerable.Range(0, clients).Select(i => Task.Run(() => ClientAsync(i, round, host, port, stop.Token)))];
-                if (round % 10 == 0)
+                if (restartEvery > 0 && round % restartEvery == 0)
                 {
                     // A rolling restart: requests may fail from here on, but the server has to stop, in time and without a complaint.
                     await Task.Delay(TimeSpan.FromSeconds(roundSeconds / 4));
                     s_stopping = true;
                     long stopped = Stopwatch.GetTimestamp();
-                    using (Process kill = Process.Start("kill", ["-TERM", $"{server.Id}"]))
+                    using (Process kill = Process.Start("kill", ["-TERM", $"{server.Process.Id}"]))
                         await kill.WaitForExitAsync();
                     await stop.CancelAsync();
-                    try { await server.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60)); }
-                    catch (TimeoutException) { Fail("the server did not stop within 60 s"); }
-                    if (server.HasExited && server.ExitCode != 0)
-                        Fail($"the server ended with exit code {server.ExitCode}");
-                    await Task.WhenAll(load);
+                    await server.EndAsync(s_patience, "the server did not stop within 60 s");
+                    await Task.WhenAll(load).WaitAsync(2 * s_patience);
                     Console.WriteLine($"{Elapsed()} round {round}: stopped under load in {Stopwatch.GetElapsedTime(stopped).TotalSeconds:F1} s");
-                    server.Dispose();
                     server = await StartServerAsync(arm, port, cpus);
                     baseline = null;
+                    roundsSinceStart = 0;
                     continue;
                 }
 
-                await Task.WhenAll(load).WaitAsync(TimeSpan.FromSeconds(roundSeconds + 120));
+                // The end of a round starts nothing new; what is under way has to succeed.
+                await Task.WhenAll(load).WaitAsync(TimeSpan.FromSeconds(roundSeconds) + 2 * s_patience);
+                for (int kind = 0; kind < Kinds; kind++)
+                {
+                    if (s_checkedByKind[kind] == 0)
+                        Fail($"round {round}: no exchange of kind {kind} succeeded");
+                }
                 Stats stats = await SettleAsync(host, port, baseline);
                 Console.WriteLine($"{Elapsed()} round {round}: {Volatile.Read(ref s_checked):N0} checked; connections {stats.Connections}, descriptors " +
                     $"{stats.Descriptors}, threads {stats.Threads}, working set {stats.WorkingSetMb} MB, heap {stats.HeapMb} MB");
                 // The second round is the reference: by then pools and caches are filled.
-                if (round % 10 == 2)
+                if (roundsSinceStart == 2)
                     baseline = stats;
-                else if (baseline != null && stats.WorkingSetMb > baseline.WorkingSetMb * 2 + 100)
-                    Fail($"the working set grew from {baseline.WorkingSetMb} to {stats.WorkingSetMb} MB");
+                else if (baseline != null && (stats.WorkingSetMb > baseline.WorkingSetMb * 2 + 100 || stats.HeapMb > baseline.HeapMb * 2 + 100))
+                    Fail($"memory grew from {baseline.WorkingSetMb} ({baseline.HeapMb} on the heap) to {stats.WorkingSetMb} ({stats.HeapMb}) MB");
+                else if (baseline != null && stats.Threads > baseline.Threads + 50)
+                    Fail($"there were {baseline.Threads} threads and are {stats.Threads}");
             }
         }
         catch (Exception ex)
@@ -90,9 +126,8 @@ public static class Soak
         }
         finally
         {
-            if (!server.HasExited)
-                server.Kill();
-            server.Dispose();
+            server.Process.Kill();
+            await server.EndAsync(s_patience, "the server cannot be killed", killed: true);
         }
 
         foreach (string failure in s_failures.Take(20))
@@ -109,22 +144,52 @@ public static class Soak
             s_failures.Enqueue($"{DateTime.UtcNow:HH:mm:ss} {message}");
     }
 
-    private static async Task<Process> StartServerAsync(string arm, int port, string? cpus)
+    private sealed record Server(Process Process, Task Log)
+    {
+        /// <summary>Waits for the end and for the last line the server wrote: errors often come with the shutdown.</summary>
+        public async Task EndAsync(TimeSpan limit, string complaint, bool killed = false)
+        {
+            try
+            {
+                await Process.WaitForExitAsync().WaitAsync(limit);
+            }
+            catch (TimeoutException)
+            {
+                Fail(complaint);
+                Process.Kill();
+                await Process.WaitForExitAsync();
+                killed = true;
+            }
+            await Log;
+            if (!killed && Process.ExitCode != 0)
+                Fail($"the server ended with exit code {Process.ExitCode}");
+            Process.Dispose();
+        }
+    }
+
+    private static async Task<Server> StartServerAsync(string arm, int port, string? cpus)
     {
         string[] self = [Environment.ProcessPath!, .. Compare.EntryPoint(), "soak-server", arm, $"{port}"];
         string[] command = cpus == null ? self : ["taskset", "-c", cpus, .. self];
         var start = new ProcessStartInfo(command[0], command[1..]) { RedirectStandardOutput = true };
         Process server = Process.Start(start)!;
-        string? line = await server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(60));
-        if (line?.StartsWith(BenchServer.ReadyPrefix, StringComparison.Ordinal) != true)
-            throw new InvalidOperationException($"The server did not start: {line}");
-        Console.WriteLine(line);
-        _ = Task.Run(async () =>
+        try
+        {
+            string? line = await server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(60));
+            if (line?.StartsWith(BenchServer.ReadyPrefix, StringComparison.Ordinal) != true)
+                throw new InvalidOperationException($"The server did not start: {line}");
+            Console.WriteLine(line);
+        }
+        catch
+        {
+            server.Kill();
+            throw;
+        }
+        return new(server, Task.Run(async () =>
         {
             while (await server.StandardOutput.ReadLineAsync() is { } text)
                 Fail("server: " + text);
-        });
-        return server;
+        }));
     }
 
     // ── After a round ──
@@ -137,12 +202,12 @@ public static class Soak
         {
             Stats stats = JsonSerializer.Deserialize<Stats>(await http.GetStringAsync("/stats"))!;
             // One connection is this one.
-            bool settled = stats.Connections <= 1 && (baseline == null || stats.Descriptors <= baseline.Descriptors + 5);
+            bool settled = stats.Connections <= 1 && stats.TransportResidue == null && (baseline == null || stats.Descriptors <= baseline.Descriptors + 5);
             if (settled)
                 return stats;
             if (Environment.TickCount64 > deadline)
             {
-                Fail($"30 s after the last client left: {stats.Connections - 1} connections and {stats.Descriptors} descriptors (reference: {baseline?.Descriptors})");
+                Fail($"30 s after the last client left: {stats.Connections - 1} connections and {stats.Descriptors} descriptors (reference: {baseline?.Descriptors}); {stats.TransportResidue}");
                 return stats;
             }
             await Task.Delay(200);
@@ -168,10 +233,11 @@ public static class Soak
             try
             {
                 await play(random, host, port, stop);
+                Interlocked.Increment(ref s_checkedByKind[Math.Min(index % 8, Kinds - 1)]);
             }
             catch (Exception ex)
             {
-                if (s_stopping || stop.IsCancellationRequested && ex is OperationCanceledException or HttpRequestException or IOException or WebSocketException)
+                if (s_stopping)
                     return;
                 Fail($"client {index} ({play.Method.Name}): {ex.GetType().Name}: {ex.Message} {ex.InnerException?.Message}");
                 return;
@@ -191,7 +257,7 @@ public static class Soak
             BaseAddress = new Uri($"{(tls ? "https" : "http")}://{host}:{port}"),
             DefaultRequestVersion = version,
             DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
-            Timeout = TimeSpan.FromSeconds(60),
+            Timeout = Timeout.InfiniteTimeSpan, // each exchange has its own
         };
     }
 
@@ -208,32 +274,36 @@ public static class Soak
 
     private static async Task ExchangeAsync(HttpClient http, Random random)
     {
+        using var patience = new CancellationTokenSource(s_patience);
+        CancellationToken limit = patience.Token;
         int size = random.Next(4) switch { 0 => random.Next(200), 1 => random.Next(20_000), 2 => random.Next(200_000), _ => random.Next(2_000_000) };
+        int content = random.Next();
         switch (random.Next(5))
         {
             case 0:
-                if (await http.GetStringAsync("/plaintext") != "Hello, World!")
+                if (await http.GetStringAsync("/plaintext", limit) != "Hello, World!")
                     Fail("plaintext differs");
                 break;
             case 1:
             case 2:
-                await CheckBytesAsync(await http.GetStreamAsync($"/bytes?n={size}{(random.Next(3) == 0 ? "&slow=1" : "")}"), size);
+                await CheckBytesAsync(
+                    await http.GetStreamAsync($"/bytes?n={size}&c={content}{(random.Next(3) == 0 ? "&slow=1" : "")}", limit), content, size, limit);
                 break;
             case 3:
-                byte[] body = Pattern(size);
-                using (HttpResponseMessage response = await http.PostAsync("/hash", new ByteArrayContent(body)))
+                byte[] body = Content(content, 0, size);
+                using (HttpResponseMessage response = await http.PostAsync("/hash", new ByteArrayContent(body), limit))
                 {
-                    if (await response.Content.ReadAsStringAsync() != Convert.ToHexString(SHA256.HashData(body)))
+                    if (await response.Content.ReadAsStringAsync(limit) != Convert.ToHexString(SHA256.HashData(body)))
                         Fail($"the hash of an upload of {size} bytes differs");
                 }
                 break;
             default:
                 // Gives up in the middle of the response.
-                using (HttpResponseMessage response = await http.GetAsync("/bytes?n=3000000", HttpCompletionOption.ResponseHeadersRead))
+                using (HttpResponseMessage response = await http.GetAsync($"/bytes?n=3000000&c={content}", HttpCompletionOption.ResponseHeadersRead, limit))
                 {
                     var some = new byte[random.Next(1, 100_000)];
-                    await (await response.Content.ReadAsStreamAsync()).ReadExactlyAsync(some);
-                    if (!some.AsSpan().SequenceEqual(Pattern(some.Length)))
+                    await (await response.Content.ReadAsStreamAsync(limit)).ReadExactlyAsync(some, limit);
+                    if (!some.AsSpan().SequenceEqual(Content(content, 0, some.Length)))
                         Fail("the beginning of an abandoned response differs");
                 }
                 break;
@@ -241,21 +311,19 @@ public static class Soak
         Interlocked.Increment(ref s_checked);
     }
 
-    private static async Task CheckBytesAsync(Stream stream, int size)
+    private static async Task CheckBytesAsync(Stream stream, int content, int size, CancellationToken limit)
     {
         await using (stream)
         {
             var buffer = new byte[16 * 1024];
             int position = 0, read;
-            while ((read = await stream.ReadAsync(buffer)) > 0)
+            while ((read = await stream.ReadAsync(buffer, limit)) > 0)
             {
-                for (int i = 0; i < read; i++)
+                int same = buffer.AsSpan(0, read).CommonPrefixLength(Content(content, position, read));
+                if (same != read)
                 {
-                    if (buffer[i] != PatternAt(position + i))
-                    {
-                        Fail($"byte {position + i} of {size} differs");
-                        return;
-                    }
+                    Fail($"byte {position + same} of {size} differs");
+                    return;
                 }
                 position += read;
             }
@@ -274,30 +342,35 @@ public static class Soak
 
     private static async Task WebSocketAsync(Random random, string host, int port, CancellationToken stop)
     {
+        using var patience = new CancellationTokenSource(s_patience);
         using var socket = new ClientWebSocket();
-        await socket.ConnectAsync(new Uri($"ws://{host}:{port}/ws"), CancellationToken.None);
+        await socket.ConnectAsync(new Uri($"ws://{host}:{port}/ws"), patience.Token);
         for (int i = random.Next(1, 200); i > 0 && !stop.IsCancellationRequested; i--)
         {
-            byte[] message = Pattern(random.Next(1, 40_000));
+            patience.CancelAfter(s_patience);
+            byte[] message = Content(random.Next(), 0, random.Next(1, 40_000));
             // Sends and receives at the same time: a large message does not fit into the buffers on the way.
-            Task send = socket.SendAsync(message, WebSocketMessageType.Binary, endOfMessage: true, CancellationToken.None);
-            var echo = new byte[message.Length];
-            for (int received = 0; received < echo.Length;)
+            Task send = socket.SendAsync(message, WebSocketMessageType.Binary, endOfMessage: true, patience.Token);
+            var echo = new byte[message.Length + 1];
+            int received = 0;
+            WebSocketReceiveResult result;
+            do
             {
-                WebSocketReceiveResult result = await socket.ReceiveAsync(new ArraySegment<byte>(echo, received, echo.Length - received), CancellationToken.None);
+                result = await socket.ReceiveAsync(new ArraySegment<byte>(echo, received, echo.Length - received), patience.Token);
                 if (result.MessageType == WebSocketMessageType.Close)
                     throw new IOException("closed by the server");
                 received += result.Count;
             }
+            while (!result.EndOfMessage && received < echo.Length);
             await send;
-            if (!echo.AsSpan().SequenceEqual(message))
+            if (result.MessageType != WebSocketMessageType.Binary || !echo.AsSpan(0, received).SequenceEqual(message))
                 Fail("a WebSocket echo differs");
             Interlocked.Increment(ref s_checked);
         }
         if (random.Next(3) == 0)
             socket.Abort();
         else
-            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None);
+            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, patience.Token);
     }
 
     /// <summary>Clients nobody wants. Whatever happens to them is fine; the others and the server must not notice.</summary>
@@ -339,17 +412,49 @@ public static class Soak
 
     // ── Server ──
 
-    internal static byte PatternAt(int i) => (byte)(i * 31 + (i >> 8) * 7 + (i >> 16));
-
-    internal static byte[] Pattern(int length)
+    /// <summary>Bytes that say which content they belong to and where they are in it.</summary>
+    private static byte[] Content(int content, int position, int length)
     {
         var bytes = new byte[length];
-        for (int i = 0; i < bytes.Length; i++)
-            bytes[i] = PatternAt(i);
+        FillContent(bytes, content, position);
         return bytes;
     }
 
-    private static readonly byte[] s_pattern = Pattern(20_000_000);
+    private static void FillContent(Span<byte> bytes, int content, int position)
+    {
+        ulong word = 0;
+        for (int i = 0; i < bytes.Length; i++, position++)
+        {
+            if (i == 0 || position % 8 == 0)
+            {
+                // SplitMix64
+                word = ((ulong)(uint)content << 32 | (uint)(position / 8)) * 0x9E3779B97F4A7C15;
+                word = (word ^ word >> 30) * 0xBF58476D1CE4E5B9;
+                word ^= word >> 27;
+            }
+            bytes[i] = (byte)(word >> position % 8 * 8);
+        }
+    }
+
+    private static readonly ConcurrentDictionary<string, long> s_transport = new();
+    private static readonly MeterListener s_transportMeter = ListenToTransport();
+
+    private static MeterListener ListenToTransport()
+    {
+        var listener = new MeterListener
+        {
+            InstrumentPublished = static (instrument, self) =>
+            {
+                if (instrument.Meter.Name == "Kestrel.Transport.IoUring")
+                    self.EnableMeasurementEvents(instrument);
+            },
+        };
+        listener.SetMeasurementEventCallback<long>(static (instrument, value, _, _) => s_transport[instrument.Name] = value);
+        listener.SetMeasurementEventCallback<int>(static (instrument, value, _, _) => s_transport[instrument.Name] = value);
+        listener.Start();
+        return listener;
+    }
+
     private static long s_requests;
 
     internal static async Task HandleAsync(HttpContext context, Func<int> connections)
@@ -362,19 +467,21 @@ public static class Soak
                 await response.WriteAsync("Hello, World!");
                 break;
             case "/bytes":
-                int size = int.Parse(context.Request.Query["n"]!);
+                int size = int.Parse(context.Request.Query["n"]!), content = int.Parse(context.Request.Query["c"].FirstOrDefault() ?? "0");
+                bool slow = context.Request.Query.ContainsKey("slow");
                 response.ContentLength = size;
-                if (!context.Request.Query.ContainsKey("slow"))
-                {
-                    await response.Body.WriteAsync(s_pattern.AsMemory(0, size));
-                    break;
-                }
                 for (int sent = 0; sent < size;)
                 {
-                    int piece = Math.Min(size - sent, 1 + Random.Shared.Next(60_000));
-                    await response.Body.WriteAsync(s_pattern.AsMemory(sent, piece));
-                    await response.Body.FlushAsync();
+                    int piece = Math.Min(size - sent, slow ? 1 + Random.Shared.Next(60_000) : 400_000);
+                    byte[] bytes = ArrayPool<byte>.Shared.Rent(piece);
+                    FillContent(bytes.AsSpan(0, piece), content, sent);
+                    await response.Body.WriteAsync(bytes.AsMemory(0, piece));
+                    // At once, so that memory the transport still sends from would show up as wrong bytes.
+                    ArrayPool<byte>.Shared.Return(bytes);
                     sent += piece;
+                    if (!slow)
+                        continue;
+                    await response.Body.FlushAsync();
                     if (Random.Shared.Next(4) == 0)
                         await Task.Delay(1);
                 }
@@ -405,6 +512,7 @@ public static class Soak
                 break;
             case "/stats":
                 GC.Collect();
+                s_transportMeter.RecordObservableInstruments();
                 using (Process self = Process.GetCurrentProcess())
                 {
                     await response.WriteAsync(JsonSerializer.Serialize(new Stats(
@@ -413,7 +521,8 @@ public static class Soak
                         self.Threads.Count,
                         self.WorkingSet64 >> 20,
                         GC.GetTotalMemory(false) >> 20,
-                        Volatile.Read(ref s_requests))));
+                        Volatile.Read(ref s_requests),
+                        new(s_transport))));
                 }
                 break;
             default:

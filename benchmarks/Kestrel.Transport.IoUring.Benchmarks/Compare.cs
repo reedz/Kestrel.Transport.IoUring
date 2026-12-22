@@ -106,10 +106,13 @@ public static partial class Compare
             ratios[workload.Name] = [.. rps];
             RatioEstimate estimate = RatioEstimate.FromRatios(rps);
             RatioEstimate cpu = RatioEstimate.FromRatios(PairRatios(static s => s.ServerCpuUs));
-            string verdict = estimate.Lower >= 1 ? "faster" : estimate.Lower >= NonInferior ? "not slower" : estimate.Upper < NonInferior ? "SLOWER" : "inconclusive";
-            allPass &= estimate.Lower >= NonInferior;
-            anyFail |= verdict == "SLOWER";
             double client = samples.Max(s => s.ClientCores) / Math.Min(clientThreads, CountCpus(clientCpus));
+            // A client that is the bottleneck makes both servers look the same. It cannot make one look faster than it is.
+            bool clientLimited = client > 0.95 && estimate.Lower < 1;
+            string verdict = estimate.Lower >= 1 ? "faster" : estimate.Upper < NonInferior ? "SLOWER"
+                : estimate.Lower >= NonInferior && !clientLimited ? "not slower" : "inconclusive";
+            allPass &= estimate.Lower >= NonInferior && !clientLimited;
+            anyFail |= verdict == "SLOWER";
             string latency = "";
             if (load > 0)
             {
@@ -127,7 +130,7 @@ public static partial class Compare
             Console.WriteLine($"{"geometric mean",-14} {"",12} {"",12}  {overall.Ratio,6:F3} [{overall.Lower:F3}, {overall.Upper:F3}]");
             allPass &= overall.Lower > 1;
         }
-        Console.WriteLine(anyFail ? "RESULT: FAIL" : allPass ? "RESULT: PASS" : "RESULT: INCONCLUSIVE");
+        Console.WriteLine((anyFail ? "RESULT: FAIL" : allPass ? "RESULT: PASS" : "RESULT: INCONCLUSIVE") + (load > 0 ? "" : " (throughput only)"));
         return anyFail ? 2 : allPass ? 0 : 3;
     }
 
@@ -195,7 +198,9 @@ public static partial class Compare
                 VerifyConfiguration(build[0].Split('+'), info);
 
                 // TLS has more code to compile while the server is already busy.
-                await LoadAsync(context, workload, port, workload.Tls ? context.Warmup * 3 / 2 : context.Warmup, rate: null);
+                (string warmup, _) = await LoadAsync(context, workload, port, workload.Tls ? context.Warmup * 3 / 2 : context.Warmup, rate: null);
+                if (CountErrors(warmup) is > 0 and var warmupErrors)
+                    throw new InvalidOperationException($"{warmupErrors} errors while warming up");
                 TimeSpan cpuBefore = process.TotalProcessorTime;
                 long started = Stopwatch.GetTimestamp();
                 (string text, TimeSpan clientCpu) = await LoadAsync(context, workload, port, context.Seconds, rate);
@@ -203,10 +208,9 @@ public static partial class Compare
                 process.Refresh();
                 double serverCpu = (process.TotalProcessorTime - cpuBefore).TotalSeconds;
                 double requests = double.Parse(RequestsRegex().Match(text).Groups[1].Value, CultureInfo.InvariantCulture);
-                long errors = ErrorsRegex().Matches(text).Sum(m => long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture));
                 return new(pair, arm, workload.Name, double.Parse(RpsRegex().Match(text).Groups[1].Value, CultureInfo.InvariantCulture),
                     Percentile(text, "50"), Percentile(text, "99"), serverCpu / requests * 1e6, serverCpu / elapsed,
-                    clientCpu.TotalSeconds / elapsed, process.WorkingSet64 / 1048576.0, errors, server, Failure: null);
+                    clientCpu.TotalSeconds / elapsed, process.WorkingSet64 / 1048576.0, CountErrors(text), server, Failure: null);
             }
             finally
             {
@@ -220,6 +224,9 @@ public static partial class Compare
         }
     }
 
+    private static long CountErrors(string text) =>
+        ErrorsRegex().Matches(text).Sum(static m => long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture));
+
     /// <summary>The kernel drops what it does not support; the sample would then carry the wrong name.</summary>
     private static void VerifyConfiguration(string[] arm, ServerInfo info)
     {
@@ -229,9 +236,12 @@ public static partial class Compare
             "plain" => info.SetupFlags == 0,
             "defer" => (info.SetupFlags & DeferTaskRun) != 0,
             "sqpoll" => (info.SetupFlags & SqPoll) != 0,
+            "files" => info.RegisteredFiles,
             _ when variant.StartsWith("rings", StringComparison.Ordinal) => info.Rings == int.Parse(variant[5..], CultureInfo.InvariantCulture),
             _ => true,
         });
+        // Every arm is meant to have it.
+        matches &= arm[0] != "iouring" || info.BufferRing || Environment.OSVersion.Version < new Version(6, 0);
         if (!matches)
             throw new InvalidOperationException($"the server is not what was asked for: {info}");
     }
