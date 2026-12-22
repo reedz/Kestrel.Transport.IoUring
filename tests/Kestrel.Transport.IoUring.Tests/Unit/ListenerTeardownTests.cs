@@ -314,7 +314,8 @@ public class ListenerTeardownTests
             await first.ConnectAsync(listener.EndPoint);
             var connection = (await listener.AcceptAsync().AsTask().WaitAsync(Limit))!;
             await second.ConnectAsync(listener.EndPoint);
-            await listener.AcceptAsync().AsTask().WaitAsync(Limit);
+            var other = (await listener.AcceptAsync().AsTask().WaitAsync(Limit))!;
+            await Conformance.TransportHarness.ReceivesAreArmedAsync(second, other);
             var read = connection.Transport.Input.ReadAsync().AsTask();
 
             // Data for both waits for the same pass of the loop, which gets stuck copying the second one's.

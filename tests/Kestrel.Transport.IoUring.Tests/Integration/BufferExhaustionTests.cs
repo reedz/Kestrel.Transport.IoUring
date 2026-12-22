@@ -49,6 +49,7 @@ public class BufferExhaustionTests(ITestOutputHelper output)
                 clients.Add(await ConnectAsync((IPEndPoint)listener.EndPoint));
                 servers.Add((await listener.AcceptAsync().AsTask().WaitAsync(Short))!);
             }
+            await Conformance.TransportHarness.ReceivesAreArmedAsync(clients[^1], servers[^1]);
             listener.ReceiveBuffersForTests.Should().Be(64);
 
             // Everybody has data before the loop looks again.
@@ -270,6 +271,8 @@ public class BufferExhaustionTests(ITestOutputHelper output)
             {
                 clients.Add(await ConnectAsync((IPEndPoint)listener.EndPoint));
                 var server = (await listener.AcceptAsync().AsTask().WaitAsync(Short))!;
+                if (i == PassBatch - 1)
+                    await Conformance.TransportHarness.ReceivesAreArmedAsync(clients[i], server);
                 reads.Add(server.Transport.Input.ReadAsync().AsTask());
             }
             hold.Reset();

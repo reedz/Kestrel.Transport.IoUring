@@ -172,6 +172,16 @@ internal sealed class TransportHarness : IAsyncDisposable
         return closed.Task;
     }
 
+    /// <summary>
+    /// A connection is delivered before its first receive is submitted. If the last one has received something, so can all before it.
+    /// </summary>
+    public static async Task ReceivesAreArmedAsync(Socket lastClient, ConnectionContext last)
+    {
+        await lastClient.SendAsync(new byte[1], SocketFlags.None);
+        var read = await last.Transport.Input.ReadAsync().AsTask().WaitAsync(Limit);
+        last.Transport.Input.AdvanceTo(read.Buffer.End);
+    }
+
     public static async Task WaitUntilAsync(Func<bool> condition, string what)
     {
         long deadline = Environment.TickCount64 + (long)Limit.TotalMilliseconds;
