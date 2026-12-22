@@ -159,9 +159,7 @@ On the repository's 2-CPU Linux witness host, the current matrix produced:
 - **Zero request errors**.
 
 See [BENCHMARKS.md](BENCHMARKS.md) for prerequisites, raw methodology, per-cell
-results, and the exact command. A local Phoronix Test Suite profile that compares
-the transports on ASP.NET Core workloads (static file, plaintext, JSON; .NET 10 and
-.NET 11 RC2) lives in [`phoronix/`](phoronix/README.md); it is not published anywhere.
+results, and the exact command.
 
 ## More documentation
 

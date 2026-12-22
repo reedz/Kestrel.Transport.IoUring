@@ -1,6 +1,6 @@
 # Known issues
 
-Findings from the cross-verified reviews of the `feature/pts-readiness` work that are **not fixed**, so nobody has to
+Findings from the cross-verified reviews of the 2.4.0 work that are **not fixed**, so nobody has to
 rediscover them. Fixed items are in the commit history; this list is only what remains. "Reproduced" means a test or
 probe showed it; otherwise it was established by independent source reviews.
 
@@ -34,7 +34,7 @@ probe showed it; otherwise it was established by independent source reviews.
   re-arms less often (121 of 128 went to one ring once on the loaded test machine). And a single-shot accept takes
   one connection per pass of the ring's loop, where a multishot accept empties the listen queue at once. With 4,000
   clients connecting at once on two rings (this VM, 20-90 s plaintext runs, default backlog 512), 6 of 8
-  shared-socket runs (one through the Phoronix profile) had requests waiting over 2 s (wrk timeouts, 2 to 1,148 per
+  shared-socket runs had requests waiting over 2 s (wrk timeouts, 2 to 1,148 per
   run; maximum latency 0.6-2.0 s) and the listen queue overflowed (up to 5,654 drops per run, resent SYNs); 5
   `SO_REUSEPORT` runs had no errors, no overflows and a 0.22-0.31 s maximum. A backlog of 4,096 removed the
   overflows but not the timeouts (1,247 in one of two runs). Throughput was the same. Handing accepted connections
@@ -80,5 +80,4 @@ probe showed it; otherwise it was established by independent source reviews.
 * All measurements were taken on a 2 vCPU shared VM with high run-to-run variance; see `BENCHMARKS.md` for what was
   and was not concluded. Multi-ring scaling, TLS and HTTP/2 were not measured.
 * **4,000 connections on one ring is borderline here.** A few requests occasionally wait over 2 s (about 1 run in
-  10 of 30 s, before and after this work; no listen-queue overflows), which fails the Phoronix profile's
-  zero-error rule for that configuration. The cause was not found; it is not the pipe memory pool.
+  10 of 30 s, before and after this work; no listen-queue overflows). The cause was not found; it is not the pipe memory pool.

@@ -25,7 +25,7 @@ public class LargeResponseTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(118_047)]       // the PTS test.html size
+    [InlineData(118_047)]       // a typical static page, about 29 pipe segments
     [InlineData(1_000_003)]     // odd size, spans hundreds of pipe segments
     [InlineData(8 * 1024 * 1024)]
     public async Task Response_IsDeliveredByteForByte(int length)

@@ -67,9 +67,9 @@ Matrix medians:
 Raw CSV and `wrk`/`wrk2` output for this run are retained as session witness
 artifacts rather than committed benchmark products.
 
-## ASP.NET Core workloads under the Phoronix profile (2 vCPU development VM)
+## Static file, plaintext and JSON (2 vCPU development VM)
 
-These numbers come from the `phoronix/` profile and an A/B harness on a **2 vCPU, shared** Azure VM (Linux 6.17,
+These numbers come from an A/B harness on a **2 vCPU, shared** Azure VM (Linux 6.17,
 .NET 10.0.13), one io_uring ring, server and `wrk` pinned to separate CPUs, 8 s runs, 3 rounds with rotating
 variant order. They validate correctness and relative effects, **not** multi-ring scaling or absolute throughput,
 and spreads between rounds were large (the plaintext rows moved by 40-100%), so only large, consistent effects are
@@ -95,13 +95,13 @@ Server CPU per 1,000 requests (ms, lower is better): static file 361/382 (base/n
   count (see the follow-up below).
 * **JSON** is consistently 27-30% faster than sockets at 20/100 connections with 18-25% less CPU per request.
   The earlier small-connection plaintext figures are too noisy on this VM to quote.
-* **Sustained gates through the PTS pipeline** (90 s, 1 run, one ring, no errors of any kind): plaintext at 4,000
+* **Sustained 90 s gates** (1 run, one ring, no errors of any kind): plaintext at 4,000
   connections 37.9k (io_uring) vs 27.5k (sockets) RPS; static file at 1,000 connections 5.1k vs 5.8k. 4,000
   connections is the case that produced an ENOBUFS storm (27k-89k completions per second with thousands of client
   timeouts) before the receive-retry rewrite; it now completes with zero errors. Rerun on the final tree
-  (`e392f35`, `--no-egress`, all without errors): plaintext at 4,000 connections 39.6k (io_uring) vs 41.1k (sockets)
+  (`e392f35`, all without errors): plaintext at 4,000 connections 39.6k (io_uring) vs 41.1k (sockets)
   on one ring and 48.3k vs 39.6k with `rings=auto` (two rings here); static file at 1,000 connections 7.7k vs 7.7k.
-  Single runs on a shared VM: treat these as gates, not comparisons. Repeated 30 s runs outside PTS later showed
+  Single runs on a shared VM: treat these as gates, not comparisons. Repeated 30 s runs later showed
   that this gate is borderline on this machine: even the build from before this work had a few requests waiting
   over 2 s (wrk timeouts) in about 1 run in 10 (2 of 15),
   and a change to when the IO loop submits mid-batch raised that to about 4 in 10 until it was narrowed again (in
@@ -109,8 +109,7 @@ Server CPU per 1,000 requests (ms, lower is better): static file 361/382 (base/n
   with each completion pass also limited to one queue's worth, 0 of 8 against 1 of 8 without the limit, at the same
   throughput). The pipe memory pool made no difference there (4 of 8 runs either way).
 * Not measured here: multi-ring scaling (two rings on two CPUs only show the multi-ring path works), TLS/HTTP2, any
-  machine with more than 2 CPUs. Run `phoronix/run-local.sh` on a larger machine for those (see
-  `phoronix/README.md`).
+  machine with more than 2 CPUs.
 
 ### Follow-up: the static-file gap and its fix (pipe memory pool)
 
