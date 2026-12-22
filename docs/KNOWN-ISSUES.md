@@ -63,9 +63,11 @@ probe showed it; otherwise it was established by independent source reviews.
 
 ## Formal models
 
-* `specs/tla/MultiListener.tla` still abstracts worker unbind as completing only once the worker's live connections
-  are gone (header item 7). Its ownership claims do not depend on that timing, and the unbind-alone contract is
-  checked in `Listener.tla` (`UnbindAloneKeepsLoopRunning`) and by the shutdown tests.
+* `docs/LIFECYCLE.md` is modelled in `specs/tla` by `ConnectionLifecycle.tla` (one connection) and `AcceptDelivery.tla`
+  (undelivered connections of one ring). `Listener.tla` (several slots, a bounded submission queue, a parking loop) and
+  `MultiListener.tla` (several rings) use the same rules, but that the models agree is an assumption, not a checked
+  refinement. `ConnectionClosed`, the socket feature and the size of the receive budget are covered by tests only.
+* `MultiListener.tla` takes for granted that the ring of a discarded connection finalizes it (header item 9).
 * The receive-retry arm budget and FIFO order are tested (`ListenerRecvRetryBudgetTests`) but only abstracted in the
   models.
 * `Teardown.tla` models the drain with one request per kind and a bounded completion queue; `Listener.tla` models

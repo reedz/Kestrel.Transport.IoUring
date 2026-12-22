@@ -217,6 +217,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     /// <summary>The owner has applied the shutdown: no more sends, and the wire action has happened.</summary>
     internal bool ShutdownApplied { get; private set; }
 
+    /// <summary>The recorded shutdown resets the peer rather than finishing the stream.</summary>
+    internal bool ShutdownResets => Volatile.Read(ref _shutdown)?.Reset == true;
+
     /// <summary>
     /// Records why the connection ends; the first reason wins. Any thread. Null is a graceful end (FIN), a reason resets the
     /// peer unless FinOnError is set. The owner must then apply it (<see cref="ApplyShutdown"/>).

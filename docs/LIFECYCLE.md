@@ -95,6 +95,8 @@ With the `Microsoft.AspNetCore.Server.Kestrel.FinOnError` switch every row uses 
 * **RST**: `connect(AF_UNSPEC)`. `SO_LINGER 0` and `close` send nothing while a request in flight, a registered-file slot or a
   `dup` still references the socket. The disconnect acts on the socket itself, so references do not matter, and it completes
   the receive and send in flight. If it fails (a seccomp profile that denies `connect`): linger 0, then `shutdown(SHUT_RDWR)`. The peer may then see FIN.
+* A receive still in flight is cancelled as well. One that was prepared before the wire action and submitted after it can stay
+  armed: the wake-up is already over, and with enough data queued a multishot receive does not look again (Linux 7.0).
 * Either way the kernel still completes every request with a completion. **A wire action is never permission to release
   memory** (**W1**).
 * Applying a shutdown also ends whatever the send loop waits for: its pending read, or an SQ-full wait. A send in the kernel ends

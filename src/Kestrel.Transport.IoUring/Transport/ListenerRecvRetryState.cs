@@ -271,7 +271,8 @@ internal sealed class ListenerRecvRetryState
             return RecvCancelRetryProcessResult.Drop;
         }
 
-        if (connectionState.IsClosing || !connectionState.HasRecvInFlight)
+        // Also for a closing connection: it cannot finish while its receive is armed.
+        if (!connectionState.HasRecvInFlight)
             return RecvCancelRetryProcessResult.Drop;
 
         if (!connectionState.RecvCancelPending &&

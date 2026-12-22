@@ -1237,13 +1237,14 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     }
 
     /// <summary>
-    /// Receiving has ended or is ending: forgets retries, stops a receive the kernel still has armed (after a shutdown it ends
-    /// by itself), and finalizes the connection if nothing else is left.
+    /// Receiving has ended or is ending: forgets retries, cancels a receive the kernel still has armed, and finalizes the
+    /// connection if nothing else is left. The cancel is needed after a shutdown too: a receive prepared before the socket was
+    /// shut down and submitted afterwards can stay armed, because the wake-up the shutdown caused is already over.
     /// </summary>
     private void OnReceiveEnded(IoUringConnection conn)
     {
         _recvRetryState.OnConnectionClosing(conn.NumericConnectionId);
-        if (conn.HasRecvInFlight && !conn.ShutdownApplied)
+        if (conn.HasRecvInFlight)
             CancelReceive(conn);
         TryFinalize(conn);
     }
