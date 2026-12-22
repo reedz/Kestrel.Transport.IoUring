@@ -198,7 +198,7 @@ public static partial class Compare
     }
 
     // When started through "dotnet x.dll" the entry point is that assembly; an apphost needs no argument.
-    private static string[] EntryPoint() =>
+    internal static string[] EntryPoint() =>
         Path.GetFileNameWithoutExtension(Environment.ProcessPath) == "dotnet" ? [typeof(Compare).Assembly.Location] : [];
 
     private static async Task<string> ReadyAsync(Process process)

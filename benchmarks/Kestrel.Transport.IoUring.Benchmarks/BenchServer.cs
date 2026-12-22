@@ -21,22 +21,58 @@ public static class BenchServer
     /// Transport arms: <c>sockets</c>, <c>iouring</c> (the library's defaults) and variants separated by '+', for example
     /// <c>iouring+inline+defer+rings2</c>.
     /// </summary>
-    public static async Task RunAsync(string arm, int port, bool tls)
+    public static Task RunAsync(string arm, int port, bool tls) =>
+        RunAsync(
+            arm,
+            options => Listen(options, IPAddress.Loopback, port, tls),
+            HandleAsync);
+
+    /// <summary>The server of <see cref="Soak"/>: HTTP on one port and TLS on the next, and warnings go to standard output.</summary>
+    public static Task RunSoakAsync(string arm, int port)
+    {
+        int connections = 0;
+        return RunAsync(
+            arm,
+            options =>
+            {
+                options.ConfigureEndpointDefaults(listen => listen.Use(next => async connection =>
+                {
+                    Interlocked.Increment(ref connections);
+                    try { await next(connection); }
+                    finally { Interlocked.Decrement(ref connections); }
+                }));
+                Listen(options, IPAddress.Any, port, tls: false);
+                Listen(options, IPAddress.Any, port + 1, tls: true);
+            },
+            context => Soak.HandleAsync(context, () => Volatile.Read(ref connections)),
+            soak: true);
+    }
+
+    private static void Listen(KestrelServerOptions options, IPAddress address, int port, bool tls) =>
+        options.Listen(address, port, listen =>
+        {
+            listen.Protocols = tls ? HttpProtocols.Http1AndHttp2 : HttpProtocols.Http1;
+            if (tls)
+                listen.UseHttps(CreateCertificate());
+        });
+
+    private static async Task RunAsync(string arm, Action<KestrelServerOptions> listen, RequestDelegate handle, bool soak = false)
     {
         string[] parts = arm.Split('+');
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
+        if (soak)
+        {
+            // What a request handler throws because its client left is not the transport's fault.
+            builder.Logging.AddSimpleConsole(options => options.SingleLine = true).SetMinimumLevel(LogLevel.Warning)
+                .AddFilter("Microsoft.AspNetCore.Server.Kestrel", LogLevel.Critical);
+        }
         builder.WebHost.UseKestrelHttpsConfiguration();
         builder.WebHost.ConfigureKestrel(options =>
         {
             options.AddServerHeader = false;
             options.Limits.MaxRequestBodySize = null;
-            options.Listen(IPAddress.Loopback, port, listen =>
-            {
-                listen.Protocols = tls ? HttpProtocols.Http1AndHttp2 : HttpProtocols.Http1;
-                if (tls)
-                    listen.UseHttps(CreateCertificate());
-            });
+            listen(options);
         });
         switch (parts[0])
         {
@@ -57,10 +93,12 @@ public static class BenchServer
         }
 
         WebApplication app = builder.Build();
-        app.Run(HandleAsync);
+        if (soak)
+            app.UseWebSockets();
+        app.Run(handle);
         await app.StartAsync();
         IoUringBindingInfo? binding = app.Services.GetServices<IConnectionListenerFactory>()
-            .OfType<IoUringTransportFactory>().SingleOrDefault()?.Bindings.Single();
+            .OfType<IoUringTransportFactory>().SingleOrDefault()?.Bindings[0];
         var info = new ServerInfo(
             binding is { Mode: IoUringBindingMode.IoUring } ? "iouring" : "sockets",
             binding?.RingCount ?? 0,
