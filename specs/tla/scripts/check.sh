@@ -199,8 +199,12 @@ MultiListener_FixDrainOnUnbindLateCompleteExpectedViolation.cfg|violation|focuse
 MultiListener_FixDrainOnUnbindExpectedViolation.cfg|violation|focused safety|invariant|DisposedHasNoDroppedRefs|2000
 MultiListener_ForwardProgress.cfg|pass|focused liveness|pass|EventuallyInTransitWitness, EventuallyMergedWitness, TransitEventuallyAccepted|2
 # The pipe scheduler's wake signal: a full fence, and the older release store.
+HandOver_CorrectedLiveness.cfg|pass|exhaustive liveness|pass|EveryConnectionIsSettled|100
+HandOver_NoRecheckLivenessExpectedViolation.cfg|violation|exhaustive liveness|temporal|EveryConnectionIsSettled|5
 HandOver_CorrectedSafety.cfg|pass|exhaustive safety|pass|OneOwner|100
 HandOver_NoRecheckExpectedViolation.cfg|violation|exhaustive safety|invariant|NothingForgotten|5
+SchedulerWake_CorrectedLiveness.cfg|pass|exhaustive liveness|pass|EveryItemRuns|100
+SchedulerWake_NoLoopFenceLivenessExpectedViolation.cfg|violation|exhaustive liveness|temporal|EveryItemRuns|10
 SchedulerWake_CorrectedSafety.cfg|pass|exhaustive safety|pass|TypeOK, NoItemWithoutWake|100
 SchedulerWake_NoLoopFenceExpectedViolation.cfg|violation|exhaustive safety|invariant|NoItemWithoutWake|10
 SchedulerWake_NoProducerFenceExpectedViolation.cfg|violation|exhaustive safety|invariant|NoItemWithoutWake|10

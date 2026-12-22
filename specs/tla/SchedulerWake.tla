@@ -19,8 +19,9 @@ EXTENDS Naturals, FiniteSets
 \* Abstractions: a delayed store is one buffered write that becomes visible at any
 \* later moment, at the latest with the thread's next interlocked operation. Other
 \* accesses are sequentially consistent. The eventfd is a flag. The loop may also be
-\* woken by a completion at any time. Each producer schedules one item. What the
-\* loop's own thread schedules needs no wake-up and is not modelled.
+\* woken by a completion at any time, but the liveness property does not count on it.
+\* Each producer schedules one item. What the loop's own thread schedules needs no
+\* wake-up and is not modelled.
 
 CONSTANTS
     Producers,
@@ -37,7 +38,7 @@ VARIABLES
     parked,      \* _parked
     announcing,  \* the loop's store of 1 is not visible yet
     eventfd,     \* a wake was written and not read
-    loop,        \* "drain", "look", "waiting"
+    loop,        \* "drain", "look", "committed" (saw nothing, not in the kernel yet), "waiting"
     producer     \* "enqueue", "look", "exchange", "wake", "done"
 
 Vars == << items, buffered, parked, announcing, eventfd, loop, producer >>
@@ -113,16 +114,30 @@ FindWork ==
     /\ loop' = "drain"
     /\ UNCHANGED << items, buffered, eventfd, producer >>
 
-Wait ==
+SeeNothing ==
     /\ loop = "look"
     /\ items = {}
+    /\ loop' = "committed"
+    /\ UNCHANGED << items, buffered, parked, announcing, eventfd, producer >>
+
+\* Whatever was scheduled since the look.
+Wait ==
+    /\ loop = "committed"
     /\ loop' = "waiting"
     /\ UNCHANGED << items, buffered, parked, announcing, eventfd, producer >>
 
-\* By the eventfd, or by any other completion.
-Return ==
+ReturnByEventFd ==
     /\ loop = "waiting"
-    /\ eventfd' \in {FALSE, eventfd}
+    /\ eventfd
+    /\ eventfd' = FALSE
+    /\ parked' = 0
+    /\ announcing' = FALSE
+    /\ loop' = "drain"
+    /\ UNCHANGED << items, buffered, producer >>
+
+ReturnByOtherCompletion ==
+    /\ loop = "waiting"
+    /\ UNCHANGED eventfd
     /\ parked' = 0
     /\ announcing' = FALSE
     /\ loop' = "drain"
@@ -135,10 +150,28 @@ Next ==
     \/ Announce
     \/ AnnouncementBecomesVisible
     \/ FindWork
+    \/ SeeNothing
     \/ Wait
-    \/ Return
+    \/ ReturnByEventFd
+    \/ ReturnByOtherCompletion
 
 Spec == Init /\ [][Next]_Vars
+
+LiveSpec ==
+    /\ Spec
+    /\ \A p \in Producers :
+        /\ WF_Vars(Enqueue(p))
+        /\ WF_Vars(ItemBecomesVisible(p))
+        /\ WF_Vars(LookAtAnnouncement(p))
+        /\ WF_Vars(TakeAnnouncement(p))
+        /\ WF_Vars(WriteEventFd(p))
+    /\ WF_Vars(RunItem)
+    /\ WF_Vars(Announce)
+    /\ WF_Vars(AnnouncementBecomesVisible)
+    /\ WF_Vars(FindWork)
+    /\ WF_Vars(SeeNothing)
+    /\ WF_Vars(Wait)
+    /\ WF_Vars(ReturnByEventFd)
 
 TypeOK ==
     /\ items \subseteq Producers
@@ -146,12 +179,16 @@ TypeOK ==
     /\ parked \in {0, 1}
     /\ announcing \in BOOLEAN
     /\ eventfd \in BOOLEAN
-    /\ loop \in {"drain", "look", "waiting"}
+    /\ loop \in {"drain", "look", "committed", "waiting"}
     /\ producer \in [Producers -> {"enqueue", "look", "exchange", "wake", "done"}]
 
 \* An item in front of a waiting loop has a wake that is written or on its way.
 NoItemWithoutWake ==
     (loop = "waiting" /\ items # {}) =>
         eventfd \/ \E p \in Producers : producer[p] \in {"look", "exchange", "wake"}
+
+\* Everything scheduled runs, without any other completion.
+EveryItemRuns ==
+    \A p \in Producers : <>(producer[p] = "done" /\ p \notin items /\ p \notin buffered)
 
 ====

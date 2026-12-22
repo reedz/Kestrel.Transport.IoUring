@@ -96,6 +96,15 @@ Next ==
 
 Spec == Init /\ [][Next]_Vars
 
+\* The taking ring runs or ends, but does not get stuck; that is what quarantine is for.
+LiveSpec ==
+    /\ Spec
+    /\ \A c \in Connections :
+        WF_Vars(Check(c)) /\ WF_Vars(Enqueue(c)) /\ WF_Vars(CheckAgain(c)) /\ WF_Vars(GiverCloses(c))
+    /\ WF_Vars(Serve)
+    /\ WF_Vars(CloseQueued)
+    /\ WF_Vars(End)
+
 TypeOK ==
     /\ fd \in [Connections -> {"accepted", "queued", "kept", "served", "closed"}]
     /\ giver \in [Connections -> {"check", "enqueue", "recheck", "close", "done"}]
@@ -110,5 +119,8 @@ OneOwner ==
 NothingForgotten ==
     ring = "ended" => \A c \in Connections : fd[c] = "queued" =>
         \E x \in Connections : giver[x] \in {"recheck", "close"}
+
+EveryConnectionIsSettled ==
+    \A c \in Connections : <>(fd[c] \in {"kept", "served", "closed"})
 
 ====
