@@ -81,6 +81,31 @@ internal static partial class Libc
         };
     }
 
+    // Not sched_setscheduler, which musl does not implement.
+    [LibraryImport("libc")]
+    private static partial nint pthread_self();
+
+    [LibraryImport("libc")]
+    private static unsafe partial int pthread_getschedparam(nint thread, int* policy, int* priority);
+
+    [LibraryImport("libc")]
+    private static unsafe partial int pthread_setschedparam(nint thread, int policy, int* priority);
+
+    /// <summary>
+    /// From now on the calling thread does not interrupt the thread that wakes it; it waits for that one to pause or to use up its
+    /// time slice. With an idle processor nothing changes. Leaves threads alone that have a special scheduling policy.
+    /// </summary>
+    internal static unsafe bool TryStopPreemptingOnWakeUp()
+    {
+        const int SCHED_OTHER = 0, SCHED_BATCH = 3;
+        int policy, priority; // struct sched_param is one int
+        nint self = pthread_self();
+        if (pthread_getschedparam(self, &policy, &priority) != 0 || policy != SCHED_OTHER)
+            return false;
+        priority = 0;
+        return pthread_setschedparam(self, SCHED_BATCH, &priority) == 0;
+    }
+
     [LibraryImport("libc", SetLastError = true)]
     internal static partial int fcntl(int fd, int cmd, int arg);
 

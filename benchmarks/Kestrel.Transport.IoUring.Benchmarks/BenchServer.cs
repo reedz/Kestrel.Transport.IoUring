@@ -90,6 +90,7 @@ public static class BenchServer
 
     private static readonly byte[] s_plaintext = "Hello, World!"u8.ToArray();
     private static readonly byte[] s_large = new byte[118_047];
+    private static readonly byte[] s_hashed = new byte[2 * 1024 * 1024];
 
     private static async Task HandleAsync(HttpContext context)
     {
@@ -119,6 +120,11 @@ public static class BenchServer
             case "/large":
                 response.ContentLength = s_large.Length;
                 await response.Body.WriteAsync(s_large);
+                break;
+            case "/compute":
+                // About a millisecond of work per request: the transport has to compete for the processor.
+                response.ContentLength = SHA256.HashSizeInBytes;
+                await response.Body.WriteAsync(SHA256.HashData(s_hashed));
                 break;
             case "/upload":
                 while (true)

@@ -134,11 +134,10 @@ public class ConnectionCorrectnessTests
 
     [Theory]
     [InlineData(1, 16384, 1)]
-    [InlineData(3, 16384, 1)]
-    [InlineData(8, 16384, 4)]
-    [InlineData(64, 16384, 8)]
+    [InlineData(8, 16384, 8)]
+    [InlineData(64, 16384, 16)]
     [InlineData(64, 2, 2)]
-    public void AutomaticThreadCount_IsOneRingForTwoProcessors_WithinLimits(int processors, int maxConnections, int expected)
+    public void AutomaticThreadCount_IsOneRingPerProcessor_WithinLimits(int processors, int maxConnections, int expected)
     {
         IoUringTransportOptions.GetAutomaticThreadCount(processors, maxConnections).Should().Be(expected);
     }

@@ -45,6 +45,22 @@ public class BatchingApplicationSchedulerTests
     }
 
     [Fact]
+    public void WakeUpPolicy_IsChangedOnlyForNormalThreads()
+    {
+        bool first = false, second = true;
+        var thread = new Thread(() =>
+        {
+            first = Native.Libc.TryStopPreemptingOnWakeUp();
+            second = Native.Libc.TryStopPreemptingOnWakeUp();
+        });
+        thread.Start();
+        thread.Join();
+
+        first.Should().BeTrue();
+        second.Should().BeFalse("a thread whose policy is not the default keeps it");
+    }
+
+    [Fact]
     public async Task ItemsLeftWhenTheLoopEnds_StillRun()
     {
         var scheduler = new BatchingApplicationScheduler();

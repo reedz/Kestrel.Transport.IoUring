@@ -95,14 +95,15 @@ public sealed class IoUringTransportOptions
     public int ReceiveBufferSize { get; set; } = 2048;
 
     /// <summary>
-    /// Number of rings, each with its own IO thread. <c>0</c>, the default, chooses one ring for every two processors, at
-    /// most 8. With more than one ring the kernel distributes incoming connections across them; see
+    /// Number of rings, each with its own IO thread. <c>0</c>, the default, chooses one ring per processor, at most 16, as
+    /// SocketTransport does for its IO queues: with fewer rings than processors, the rings are the bottleneck of small requests.
+    /// With more than one ring the kernel distributes incoming connections across them; see
     /// <see cref="EnableReusePort"/> for how they share the port.
     /// </summary>
     public int ThreadCount { get; set; }
 
     internal static int GetAutomaticThreadCount(int processorCount, int maxConnections) =>
-        Math.Max(1, Math.Min(processorCount / 2, Math.Min(8, maxConnections)));
+        Math.Min(processorCount, Math.Min(16, maxConnections));
 
     /// <summary>
     /// Enable SQPOLL mode: the kernel polls the SQ ring in a dedicated kernel thread,

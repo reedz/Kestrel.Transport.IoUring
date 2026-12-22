@@ -32,6 +32,7 @@ public static partial class Compare
         new("tls-16", "/plaintext", 16, Tls: true),
         new("tls-64", "/plaintext", 64, Tls: true),
         new("tls-large-32", "/large", 32, Tls: true),
+        new("compute-32", "/compute", 32),
     ];
 
     private const double NonInferior = 0.98;

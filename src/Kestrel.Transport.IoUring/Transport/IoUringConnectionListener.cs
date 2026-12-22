@@ -663,7 +663,13 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         // (e.g. via SetResult-inlined async continuations during ProcessCompletions)
         // skips the eventfd write — the outer loop will drain on next iteration.
         _pipeScheduler!.MarkIoThread();
-        _applicationBatches?.AttachLoop();
+        if (_applicationBatches != null)
+        {
+            _applicationBatches.AttachLoop();
+            // An application that writes a response in pieces wakes this thread with the first one. If that interrupted the
+            // application, each piece would be sent by itself, at twice the cost for a large response over TLS.
+            Libc.TryStopPreemptingOnWakeUp();
+        }
 
         // OPT C: spin budget before parking on SubmitAndWait. Configurable via
         // env var IOURING_SPIN_COUNT. 0 disables (legacy behaviour: always block).
