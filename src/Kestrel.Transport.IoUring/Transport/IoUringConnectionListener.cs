@@ -49,6 +49,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     private IoUringPipeScheduler? _pipeScheduler;
 
     private readonly PipeScheduler _applicationScheduler;
+    private readonly BatchingApplicationScheduler? _applicationBatches; // null with inline scheduling
     private ThrottledWarning _rejectionWarning = new(TimeSpan.FromSeconds(10));
 
     // Connections whose RECV failed due to SQ-full or whose RECV_CANCEL needs retry.
@@ -201,7 +202,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         _options = options;
         _applicationScheduler = options.UnsafeInlineScheduling
             ? new InlineApplicationScheduler(logger)
-            : PipeScheduler.ThreadPool;
+            : _applicationBatches = new BatchingApplicationScheduler();
         // First, before anything that needs releasing: the factory may throw.
         _memoryPool = options.MemoryPoolFactory?.Invoke() ?? new PinnedBlockMemoryPool();
         _eventFd = -1;
@@ -693,6 +694,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         // (e.g. via SetResult-inlined async continuations during ProcessCompletions)
         // skips the eventfd write — the outer loop will drain on next iteration.
         _pipeScheduler!.MarkIoThread();
+        _applicationBatches?.AttachLoop();
 
         // OPT C: spin budget before parking on SubmitAndWait. Configurable via
         // env var IOURING_SPIN_COUNT. 0 disables (legacy behaviour: always block).
@@ -756,6 +758,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                         }
                     }
 
+                    _applicationBatches?.Flush();
                     if (!didWork)
                     {
                         // OPT F: dynamic min_complete. Queued pipe-scheduler work,
@@ -813,6 +816,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         }
         finally
         {
+            _applicationBatches?.DetachLoop();
             // A dead loop can no longer cancel its accept request, so stop the port accepting first (no-op once
             // unbind has released the listening socket).
             StopAcceptingAfterLoopExit();
@@ -1487,6 +1491,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 // accepts waiting for room in the accept channel.
                 ProcessLifecycleCommands();
                 FlushPendingAccepts();
+                _applicationBatches?.Flush();
                 // Send continuations this batch produced reach the kernel now rather than after the pass, and so do
                 // accept and accept-cancel requests (pause/resume, unbind), including one an earlier short or EAGAIN
                 // enter left unconsumed. Everything else staged (re-arms, cancels) goes with the loop's submit after
@@ -1503,6 +1508,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             }
         }
 
+        _applicationBatches?.Flush();
         RetryFailedRecvs();
         RetryControlOperations();
         ResumeSendRetries();
