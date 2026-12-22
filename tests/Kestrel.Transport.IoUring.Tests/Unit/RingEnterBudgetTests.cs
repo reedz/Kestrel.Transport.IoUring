@@ -158,24 +158,38 @@ public class RingEnterBudgetTests
     }
 
     [Fact]
-    public void LargeSends_AreLeftToWorkers_BeyondTheThresholdOfOneSubmission()
+    public void LargeSends_AreLeftToOtherThreads_BeyondTheLimitOfOneSubmission()
     {
         if (!Ring.IsSupported) return;
-        using var ring = new Ring(8, IoUringConstants.IORING_SETUP_SINGLE_ISSUER | IoUringConstants.IORING_SETUP_DEFER_TASKRUN);
-        if (!ring.RequiresGetEventsToDrain) return;
+        using var ring = new Ring(8) { SendLimit = 300_000 };
 
-        ring.LeaveSendToWorker(5_000_000).Should().BeFalse("there are no workers yet");
-        ring.Submit();
-        ring.EnableWorkers(sendThreshold: 300_000);
-        ring.HasWorkers.Should().BeTrue();
+        ring.TryBeginDirectSend(200_000).Should().BeFalse();
+        ring.TryBeginDirectSend(200_000).Should().BeTrue("this submission has enough to do");
+        ring.TryBeginDirectSend(90_000).Should().BeFalse("it still fits");
+        ring.TryBeginDirectSend(50_000).Should().BeTrue();
+        ring.TryBeginDirectSend(16_000).Should().BeFalse("handing it over would take longer");
+        ring.OutstandingOperations.Should().Be(2, "teardown has to wait for them");
 
-        ring.LeaveSendToWorker(200_000).Should().BeFalse();
-        ring.LeaveSendToWorker(200_000).Should().BeTrue("this pass has enough to do");
-        ring.LeaveSendToWorker(90_000).Should().BeFalse("it still fits");
-        ring.LeaveSendToWorker(50_000).Should().BeTrue();
-        ring.LeaveSendToWorker(16_000).Should().BeFalse("handing it over would take longer");
+        StageNops(ring, 1);
         ring.Submit();
-        ring.LeaveSendToWorker(200_000).Should().BeFalse("the next pass starts anew");
+        ring.TryBeginDirectSend(200_000).Should().BeFalse("the next submission starts anew");
+        ring.EndDirectSend();
+        ring.EndDirectSend();
+        while (ring.TryPeekCompletion(out _)) ring.AdvanceCompletion();
+        ring.OutstandingOperations.Should().Be(0);
+    }
+
+    [Fact]
+    public void SubmissionTheKernelDidNotTake_StillCountsForTheNext()
+    {
+        if (!Ring.IsSupported) return;
+        using var ring = new Ring(8, 0, static (_, _, _, _) => Ring.EnterInvocationResult.Failure(IoUringConstants.EBUSY)) { SendLimit = 300_000 };
+        StageNops(ring, 1);
+        ring.TryBeginDirectSend(200_000).Should().BeFalse();
+
+        ring.Submit();
+
+        ring.TryBeginDirectSend(200_000).Should().BeTrue();
     }
 
     [Theory]

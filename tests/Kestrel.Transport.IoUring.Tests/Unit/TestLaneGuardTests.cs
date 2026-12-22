@@ -65,7 +65,7 @@ public class TestLaneGuardTests
             {
                 "plain" => ring.SetupFlags == 0,
                 "files" => ring.HasRegisteredFiles,
-                "workers" => ring.HasWorkers,
+                "directsend" => ring.SendLimit == 0 && !ring.UsesSqPollThread,
                 "sqpoll" => (ring.SetupFlags & IoUringConstants.IORING_SETUP_SQPOLL) != 0,
                 _ => throw new InvalidOperationException($"Unknown lane '{lane}'."),
             };

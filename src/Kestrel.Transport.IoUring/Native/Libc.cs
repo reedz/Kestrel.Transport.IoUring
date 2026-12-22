@@ -125,6 +125,23 @@ internal static partial class Libc
     [LibraryImport("libc", SetLastError = true)]
     internal static partial int eventfd(uint initval, int flags);
 
+    [LibraryImport("libc", SetLastError = true)]
+    private static unsafe partial nint send(int sockfd, void* buf, nuint length, int flags);
+
+    [LibraryImport("libc", SetLastError = true)]
+    private static unsafe partial nint sendmsg(int sockfd, void* msghdr, int flags);
+
+    /// <summary>
+    /// Sends what the socket takes without waiting: <paramref name="length"/> bytes at <paramref name="data"/>, or what the
+    /// <c>struct msghdr</c> there describes if it is negative. Returns their number or the negated error, like a completion.
+    /// </summary>
+    internal static unsafe int SendWithoutWaiting(int socketFd, void* data, int length)
+    {
+        const int Flags = (int)(IoUringConstants.MSG_DONTWAIT | IoUringConstants.MSG_NOSIGNAL);
+        nint sent = length < 0 ? sendmsg(socketFd, data, Flags) : send(socketFd, data, (nuint)length, Flags);
+        return sent >= 0 ? (int)sent : -Marshal.GetLastPInvokeError();
+    }
+
     /// <summary>Writes 8 bytes to an eventfd to increment its counter (wakes any waiting reader).</summary>
     [LibraryImport("libc", SetLastError = true)]
     internal static unsafe partial nint write(int fd, void* buf, nuint count);

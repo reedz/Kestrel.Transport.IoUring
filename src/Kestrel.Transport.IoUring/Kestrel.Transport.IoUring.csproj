@@ -49,7 +49,7 @@ Fixes
 - Linux before 6.15 can lose connections that a multishot accept takes; single-shot accepts are used there.
 - A log provider that throws no longer ends the process.
 - Data received for connections that are not reading is limited across the process, and so is the memory of the receive buffers.
-- Large responses at high load no longer stall for up to half a second: the kernel's worker threads help a ring that has much to send.
+- Large responses at high load no longer stall for up to half a second: ThreadPool threads help a ring that has much to send.
 - Where io_uring rings can be created but not used, as some seccomp profiles have it, the socket transport takes over.
 - SocketTransportOptions.CreateBoundListenSocket is honoured.
 - EnableSingleIssuer, EnableDeferTaskRun and EnableSqPoll work reliably, and are tested.

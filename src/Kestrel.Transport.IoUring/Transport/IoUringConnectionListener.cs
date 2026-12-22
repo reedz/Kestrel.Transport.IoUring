@@ -192,6 +192,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         _logger = logger = new ContainedLogger(logger);
         // A multi-ring listener passes one admission shared by all of its rings.
         _admission = admission ?? new ConnectionAdmission(options.MaxConnections);
+        ring.SendLimit = options.SendLimit;
         _maxConnections = options.MaxConnections;
         _options = options;
         _applicationScheduler = options.UnsafeInlineScheduling
@@ -687,7 +688,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 // A host can allow setting a ring up and forbid entering it. While Bind waits, there is still a way back.
                 if (_ring.CheckEnter() is not 0 and var errno)
                     throw new InvalidOperationException($"io_uring_enter failed with errno {errno}");
-                _ring.EnableWorkers(_options.WorkerSendThreshold);
                 // Only now, or the ring would count as busy. And only here: the kernel cancels a thread's requests when it exits.
                 SubmitAccept();
                 SubmitEventFdRead();
@@ -2005,7 +2005,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         }
         catch (Exception ex)
         {
-            ShutDown(conn, new ConnectionAbortedException("Receiving from the connection could not be started.", ex));
+            try { ShutDown(conn, new ConnectionAbortedException("Receiving from the connection could not be started.", ex)); }
+            catch (Exception shutdownError) { _logger.LogError(shutdownError, "Ending a connection that cannot receive failed."); }
         }
         return true;
     }
@@ -2421,8 +2422,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             static conn => conn.AbandonAfterFailedTeardown());
 
         // A request the kernel has taken holds its own reference to the socket, so closing our descriptor is safe. A poll thread
-        // may still take one, and would look the descriptor's number up only then, and so does a worker thread: those stay open. The
-        // connections are reset already.
+        // may still take one, and would look the descriptor's number up only then, and a thread that sends directly uses it too:
+        // those stay open. The connections are reset already.
         if (_ring.UsesSqPollThread)
         {
             StopListening();

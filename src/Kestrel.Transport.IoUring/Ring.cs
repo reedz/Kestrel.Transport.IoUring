@@ -405,59 +405,39 @@ public sealed class Ring : IDisposable
     /// <summary>The calling thread is the only one that prepares requests from now on. Checked in debug builds.</summary>
     internal void TakeOwnership() => _ownerThreadId = Environment.CurrentManagedThreadId;
 
-    // Large sends take place in io_uring_enter, on the owner's thread: about 40 us for 128 KB. If there are many, the ring falls behind
-    // while other processors are idle, and once behind it took up to half a second to catch up (measured at 70% load). So what exceeds
-    // this many bytes in one submission is left to the kernel's worker threads. That costs more in total, hence not all of it: with
-    // 1 MB, large responses were 9% faster at full load, but one run in eight still had a stall of 0.1 s.
-    internal const int DefaultWorkerSendThreshold = 512 * 1024;
+    // Sends take place in io_uring_enter, on the owner's thread: about 40 us for 128 KB. If there are many, the ring falls behind while
+    // other processors are idle, and once behind it took up to half a second to catch up (measured at 70% load). So what exceeds this many
+    // bytes in one submission is left to other threads. That costs more in total, hence not all of it: with 1 MB, large responses were 9%
+    // faster at full load, but one run in eight still had a stall of 0.1 s.
+    internal const int DefaultSendLimit = 512 * 1024;
     private const int SmallSend = 16 * 1024; // cheaper than handing it over
-    private const int MaxWorkers = 4; // of each ring
-    private int _workerSendThreshold;
     private long _stagedSendBytes;
+    private long _directSends;
 
-    /// <summary>Whether sends may take place on worker threads of the kernel.</summary>
-    internal bool HasWorkers { get; private set; }
+    /// <summary>How much the owner sends itself in one submission. 0: nothing, not even small sends (tests).</summary>
+    internal int SendLimit { get; set; } = int.MaxValue;
 
-    internal long WorkerSendsForTests { get; private set; }
-
-    /// <summary>
-    /// Owner thread. Allows worker threads, if the kernel accepts a limit for them: without one it would create a thread for every send
-    /// that waits. 0 leaves all sends to them (tests).
-    /// </summary>
-    internal unsafe void EnableWorkers(int sendThreshold)
-    {
-        // Before Linux 6.1; and nobody could help on a single processor.
-        if (!RequiresGetEventsToDrain || Environment.ProcessorCount == 1 && sendThreshold != 0)
-            return;
-
-        uint* limits = stackalloc uint[2] { 1, (uint)Math.Min(Environment.ProcessorCount, MaxWorkers) }; // for files, and for everything else
-        HasWorkers = IoUringNative.IoUringRegister(_ringFd, IoUringConstants.IORING_REGISTER_IOWQ_MAX_WORKERS, (nint)limits, 2) >= 0;
-        _workerSendThreshold = sendThreshold;
-    }
+    internal long DirectSendsForTests { get; private set; }
 
     /// <summary>
-    /// Owner thread. The kernel could not start a worker, for example because the container may not have more threads, and has given up a
-    /// send for that. True the first time.
+    /// Owner thread, before each send: whether it should take place on another thread, with a system call instead of a request. (A poll
+    /// thread of the kernel is one already.) If so, it counts as an operation of this ring until <see cref="EndDirectSend"/>.
     /// </summary>
-    internal bool GiveUpWorkers()
+    internal bool TryBeginDirectSend(int bytes)
     {
-        bool had = HasWorkers;
-        HasWorkers = false;
-        return had;
-    }
-
-    /// <summary>Owner thread, for each send it prepares: whether this one should be left to a worker thread.</summary>
-    internal bool LeaveSendToWorker(int bytes)
-    {
-        if (HasWorkers && _stagedSendBytes + bytes > _workerSendThreshold && (bytes >= SmallSend || _workerSendThreshold == 0))
+        if (UsesSqPollThread || _stagedSendBytes + bytes <= SendLimit || bytes < SmallSend && SendLimit != 0)
         {
-            WorkerSendsForTests++;
-            return true;
+            _stagedSendBytes += bytes;
+            return false;
         }
 
-        _stagedSendBytes += bytes;
-        return false;
+        _directSends++;
+        DirectSendsForTests++;
+        return true;
     }
+
+    /// <summary>Owner thread: the other thread is done with the socket and the memory.</summary>
+    internal void EndDirectSend() => _directSends--;
 
     [Conditional("DEBUG")]
     private void VerifyOwner()
@@ -488,9 +468,9 @@ public sealed class Ring : IDisposable
     private long _terminalCompletions;
     private bool _submissionsSealed;
 
-    /// <summary>Submitted requests that have not yet posted their final completion.</summary>
+    /// <summary>Submitted requests that have not yet posted their final completion, and sends that take place on other threads.</summary>
     /// <remarks>A ring that was never enabled cannot have handed anything to the kernel.</remarks>
-    internal long OutstandingOperations => IsDisabled ? 0 : _acquiredSqes - _terminalCompletions;
+    internal long OutstandingOperations => IsDisabled ? 0 : _acquiredSqes - _terminalCompletions + _directSends;
 
     /// <summary>
     /// Stops handing out SQEs (<see cref="TryGetSqe"/> reports a full queue from now on). Used once teardown has

@@ -20,8 +20,8 @@ internal static class TestTransport
         Native.IoUringKernelFeatures.ShouldUseBufferRing(true, Native.IoUringKernelFeatures.CurrentKernel());
 
     /// <summary>
-    /// <c>TEST_IOURING_RING=plain|files|sqpoll|workers</c>: every ring runs with that optional kernel feature, or with none of them, as on
-    /// kernels before 6.0; <c>workers</c> means that worker threads of the kernel do all sends. A guard test fails the lane if the ring is not what it should be.
+    /// <c>TEST_IOURING_RING=plain|files|sqpoll|directsend</c>: every ring runs with that optional kernel feature, or with none of them, as on
+    /// kernels before 6.0; <c>directsend</c> means that ThreadPool threads do all sends. A guard test fails the lane if the ring is not what it should be.
     /// </summary>
     public static string? RingLane => Environment.GetEnvironmentVariable("TEST_IOURING_RING") is { Length: > 0 } lane ? lane : null;
 
@@ -46,8 +46,8 @@ internal static class TestTransport
             case "sqpoll":
                 options.EnableSqPoll = true;
                 break;
-            case "workers":
-                options.WorkerSendThreshold = 0;
+            case "directsend":
+                options.SendLimit = 0;
                 break;
         }
     }
