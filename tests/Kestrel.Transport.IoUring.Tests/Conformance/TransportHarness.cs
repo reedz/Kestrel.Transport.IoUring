@@ -191,7 +191,7 @@ internal sealed class TransportHarness : IAsyncDisposable
         await Listener.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
     }
 
-    private sealed class SinglePool(MemoryPool<byte> pool) : IMemoryPoolFactory<byte>
+    internal sealed class SinglePool(MemoryPool<byte> pool) : IMemoryPoolFactory<byte>
     {
         public MemoryPool<byte> Create(MemoryPoolOptions? options = null) => pool;
     }

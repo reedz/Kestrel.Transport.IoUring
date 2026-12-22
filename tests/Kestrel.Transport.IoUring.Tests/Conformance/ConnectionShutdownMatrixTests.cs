@@ -230,7 +230,7 @@ public class ConnectionShutdownMatrixTests
             o.FinOnError = finOnError;
             TestTransport.ApplyLane(o);
         });
-        builder.Services.AddSingleton<IMemoryPoolFactory<byte>>(new Factory(pool));
+        builder.Services.AddSingleton<IMemoryPoolFactory<byte>>(new SinglePool(pool));
         await using var app = builder.Build();
         app.MapGet("/", () => "ok");
         app.MapGet("/slow", async (HttpContext context) =>
@@ -262,10 +262,5 @@ public class ConnectionShutdownMatrixTests
             (await http.GetStringAsync("/")).Should().Be("ok");
 
         pool.Verify().Should().BeEmpty();
-    }
-
-    private sealed class Factory(PoisoningMemoryPool pool) : IMemoryPoolFactory<byte>
-    {
-        public System.Buffers.MemoryPool<byte> Create(MemoryPoolOptions? options = null) => pool;
     }
 }
