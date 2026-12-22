@@ -1776,7 +1776,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 finOnError: _options.FinOnError);
             SetConnection(slot, created);
             conn = created;
-            conn.InitializeIoCallbacks(RequestRecvResubmit, RequestSendRetry, RequestShutdown, TryFinalize);
+            conn.InitializeIoCallbacks(RequestRecvResubmit, RequestSendRetry, RequestShutdown, sendLoopEnded: OnReceiveEnded);
             conn.StartSendLoop();
             ArmReceive(conn);
             DeliverAccepted(conn);
