@@ -164,6 +164,8 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         // Like SocketTransport: MaxReadBufferSize / MaxWriteBufferSize pause the writer, resume at half,
         // and null (or 0) means no limit.
         InputPauseThreshold = maxReadBufferSize ?? 0;
+        // The pipe pauses only at a flush.
+        _maxUnflushedBytes = InputPauseThreshold == 0 ? 64 * 1024 : (int)Math.Min(64 * 1024, InputPauseThreshold);
         OutputPauseThreshold = maxWriteBufferSize ?? 0;
         _inputPipe = new Pipe(new PipeOptions(
             pool: memoryPool,
@@ -382,8 +384,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     }
 
     /// <summary>
-    /// Submits a multishot RECV SQE with buffer selection from a provided buffer ring.
-    /// Backpressure cancels the multishot request before it is rearmed.
+    /// Receives into buffers of the ring, until it is cancelled, or once if too much data is waiting for applications already.
     /// Returns true if the SQE was queued; false if the SQ was full (caller should retry).
     /// </summary>
     public unsafe bool SubmitBufferRingRecv(ushort bufferGroupId)
@@ -401,7 +402,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         sqe->AddrOrSpliceOffIn = 0; // kernel selects buffer
         sqe->Len = 0;
         sqe->OpFlags = 0; // recv_flags (MSG_xxx) — none
-        sqe->IoPrio = (ushort)IoUringConstants.IORING_RECV_MULTISHOT;
+        sqe->IoPrio = _receiveBudget.IsScarce ? (ushort)0 : (ushort)IoUringConstants.IORING_RECV_MULTISHOT;
         sqe->Flags |= IoUringConstants.IOSQE_BUFFER_SELECT;
         sqe->BufIndexOrGroup = bufferGroupId;
         sqe->UserData = EncodeUserData(_connectionId, WireGeneration, OpType.Recv);
@@ -441,11 +442,13 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     {
         if (ExceedsPendingRecvLimit(_pendingRecvBytes, data.Length, _maxPendingRecvBytes))
         {
+            TransportMetrics.OnReceiveLimitExceeded();
             RecordShutdown(new ConnectionAbortedException("Receive backpressure buffer limit exceeded."));
             return RecvOutcome.Shutdown;
         }
         if (!_receiveBudget.TryReserve(data.Length))
         {
+            TransportMetrics.OnReceiveLimitExceeded();
             RecordShutdown(new ConnectionAbortedException("The process-wide budget for received data waiting for applications is exhausted."));
             return RecvOutcome.Shutdown;
         }
@@ -466,7 +469,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
 
     // Written to the input pipe, but not flushed yet.
     private int _unflushedBytes;
-    private const int MaxUnflushedBytes = 64 * 1024;
+    private readonly int _maxUnflushedBytes;
 
     private RecvOutcome WriteAndFlush(ReadOnlySpan<byte> data, bool moreFollows = false)
     {
@@ -481,10 +484,13 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
             // the receive buffer is larger than its blocks.
             _inputPipe.Writer.Write(data);
             _unflushedBytes += data.Length;
-            if (moreFollows && _unflushedBytes < MaxUnflushedBytes)
+            if (moreFollows && _unflushedBytes < _maxUnflushedBytes)
                 return RecvOutcome.Continue;
 
             _unflushedBytes = 0;
+            // Copying takes a moment.
+            if (IsShutDown)
+                return RecvOutcome.Shutdown;
             flush = _inputPipe.Writer.FlushAsync();
             if (flush.IsCompleted)
             {
@@ -840,9 +846,6 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     private byte[]? _gatherBlock;      // pinned: msghdr followed by the iovec array
     private nint _gatherBlockPtr;
     private List<MemoryHandle>? _gatherPins;
-    // Diagnostic shadow state: timestamp + byte count of the current pin (0 when no pin held).
-    private long _sendPinStartTs;
-    private int _sendPinByteLen;
 
     // The send loop waits for one thing at a time, a send's completion or room in the submission queue, through one
     // reusable source. SetResult runs the loop inline, so every step of it stays on the owner.
@@ -921,6 +924,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
                 while (sent < buffer.Length)
                 {
                     int length = PrepareSend(buffer.Slice(sent), out bool gather);
+                    // Pinning may take a moment.
+                    if (IsShutDown)
+                        break;
                     while (!(gather ? TrySubmitPreparedSendMsg() : TrySubmitPreparedSend(length)))
                     {
                         await WaitForSqSpace().ConfigureAwait(false);
@@ -934,8 +940,6 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
                     if (count > 0)
                     {
                         sent += count;
-                        if (count < length)
-                            SendDiagnostics.OnShortSendResubmit();
                     }
                     else if (count is not (-IoUringConstants.EINTR or -IoUringConstants.EAGAIN))
                     {
@@ -988,8 +992,6 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         // The pool's blocks are pinned for good, so this costs nothing.
         ReadOnlyMemory<byte> memory = data.First;
         _sendHandle = memory.Pin();
-        _sendPinByteLen = memory.Length;
-        _sendPinStartTs = SendDiagnostics.OnPinStart(memory.Length);
         return memory.Length;
     }
 
@@ -1084,7 +1086,6 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         _sendHandle = default;
         if (handle.Pointer != null)
         {
-            SendDiagnostics.OnPinDispose(_sendPinStartTs, _sendPinByteLen);
             Release(handle);
         }
         while (_gatherPins is { Count: > 0 })

@@ -29,6 +29,19 @@ public class KernelFeatureGateTests
         IoUringKernelFeatures.ShouldUseBufferRing(true, null).Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData("5.19.17", false)]
+    [InlineData("6.12.20", false)]
+    [InlineData("6.14.0", false)] // loses connections, although 6.14.11 does not
+    [InlineData("6.15.0", true)]
+    [InlineData("7.0.0", true)]
+    public void MultishotAccept_IsUsedOnlyWhenTheKernelReportsEveryConnection(string kernel, bool expected)
+    {
+        IoUringKernelFeatures.ShouldUseMultishotAccept(true, Version.Parse(kernel)).Should().Be(expected);
+        IoUringKernelFeatures.ShouldUseMultishotAccept(false, Version.Parse(kernel)).Should().BeFalse();
+        IoUringKernelFeatures.ShouldUseMultishotAccept(true, null).Should().BeFalse();
+    }
+
     [Fact]
     public void CoreMinimum_RejectsOnlyKernelsKnownToBeTooOld()
     {

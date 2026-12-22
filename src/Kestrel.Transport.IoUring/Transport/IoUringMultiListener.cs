@@ -154,7 +154,7 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
         int createdWorkers = 0;
         uint setupFlags = GetSetupFlags(options);
         var admission = new ConnectionAdmission(options.MaxConnections);
-        bool reusePort = options.EnableReusePort;
+        bool reusePort = options.EnableReusePort && options.CreateListenSocket == null;
         Socket? sharedSocket = null;
         // Every ring constructed with the shared socket, including one whose Bind fails: any of them may still hold
         // a reference to the socket's handle after its disposal (quarantined), which decides whether rollback may
@@ -168,10 +168,14 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
         {
             // One exclusively bound socket for every ring: a second instance fails to bind, and no other process can
             // join the port later (as it could an SO_REUSEPORT group).
-            sharedSocket = new Socket(endPoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            sharedSocket = options.CreateListenSocket is { } create
+                ? CreateSocket(create, endPoint)
+                : new Socket(endPoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
             try
             {
-                IoUringConnectionListener.BindAndListen(sharedSocket, endPoint, options.ListenBacklog, options.NoDelay);
+                if (options.CreateListenSocket == null)
+                    IoUringConnectionListener.Bind(sharedSocket, endPoint);
+                IoUringConnectionListener.Listen(sharedSocket, options.ListenBacklog, options.NoDelay);
                 publishedEndPoint = sharedSocket.LocalEndPoint ?? endPoint;
             }
             catch
@@ -224,6 +228,10 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
                         ring?.Dispose();
                 }
             }
+
+            IoUringConnectionListener[] rings = [.. workers.Cast<IoUringConnectionListener>()];
+            for (int i = 0; i < rings.Length; i++)
+                rings[i].JoinRings(rings, i);
         }
         catch
         {
@@ -233,10 +241,20 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
             throw;
         }
 
-        IoUringConnectionListener[] rings = [.. workers.Cast<IoUringConnectionListener>()];
-        for (int i = 0; i < rings.Length; i++)
-            rings[i].JoinRings(rings, i);
         return new WorkerSet(publishedEndPoint, workers, sharedSocket);
+    }
+
+    /// <summary>The application binds the socket (<c>SocketTransportOptions.CreateBoundListenSocket</c>); listening is up to us.</summary>
+    private static Socket CreateSocket(Func<EndPoint, Socket> create, EndPoint endPoint)
+    {
+        try
+        {
+            return create(endPoint);
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
+        {
+            throw new AddressInUseException(ex.Message, ex);
+        }
     }
 
     // Test seam: configures each ring after construction and before Bind. Set only from tests that run alone.

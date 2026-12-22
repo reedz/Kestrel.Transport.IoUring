@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using FluentAssertions;
+using Kestrel.Transport.IoUring.Native;
 using Kestrel.Transport.IoUring.Transport;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
@@ -324,7 +325,7 @@ public class MultiRingPortSharingTests
             foreach (var worker in Workers(listener))
             {
                 worker.OwnsListenSocket.Should().BeTrue();
-                worker.UsesMultishotAcceptForTests.Should().BeTrue();
+                worker.UsesMultishotAcceptForTests.Should().Be(IoUringKernelFeatures.ShouldUseMultishotAccept(true, IoUringKernelFeatures.CurrentKernel()));
             }
 
             using var joiner = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
@@ -347,6 +348,9 @@ public class MultiRingPortSharingTests
     [InlineData(new[] { 20, 10, 20, 20 }, 0, 1)]
     [InlineData(new[] { 17, 16, 17, 18 }, 3, 3)] // not worth a wake-up
     [InlineData(new[] { 17, 16, 17, 19 }, 3, 1)]
+    [InlineData(new[] { -1, 30, 5, 6 }, 1, 2)] // the first one is out of order
+    [InlineData(new[] { -1, 0, 0, 0 }, 3, 1)]
+    [InlineData(new[] { 40, -1, -1, -1 }, 0, 0)]
     public void Balancer_FillsRingsInTurn_ThenKeepsThemEven(int[] loads, int accepting, int expected) =>
         ConnectionBalancer.Choose(loads, accepting).Should().Be(expected);
 
@@ -391,6 +395,146 @@ public class MultiRingPortSharingTests
         int[] Loads() => [.. Workers(listener).Select(ring => ring.ActiveConnectionCountForTests)];
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task AtTheConnectionLimit_WhicheverRingAccepts_NoMoreAreServedAndTheRestAreClosed(int rings)
+    {
+        if (!Ring.IsSupported) return;
+
+        const int MaxConnections = 6;
+        await using IConnectionListener listener = rings == 1
+            ? await CreateFactory(null, MaxConnections, rings).BindAsync(new IPEndPoint(IPAddress.Loopback, 0))
+            : await BindAsync(reusePort: true, MaxConnections, rings);
+        for (int round = 0; round < 3; round++)
+        {
+            var clients = Enumerable.Range(0, 60).Select(_ => new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)).ToArray();
+            await Task.WhenAll(clients.Select(client => client.ConnectAsync(listener.EndPoint)));
+            var served = new List<ConnectionContext>();
+            for (int i = 0; i < MaxConnections; i++)
+                served.Add((await listener.AcceptAsync().AsTask().WaitAsync(Limit))!);
+
+            Task<int>[] ends = [.. clients.Select(async client =>
+            {
+                try { return await client.ReceiveAsync(new byte[1]); }
+                catch (SocketException) { return 0; }
+            })];
+            await Conformance.TransportHarness.WaitUntilAsync(() => ends.Count(static end => end.IsCompleted) == 60 - MaxConnections, "all others are closed");
+            Task<ConnectionContext?> next = listener.AcceptAsync().AsTask();
+            await Task.Delay(50);
+            next.IsCompleted.Should().BeFalse("nobody beyond the limit is served");
+
+            // Every place is given back.
+            foreach (ConnectionContext server in served)
+                await server.DisposeAsync().AsTask().WaitAsync(Limit);
+            foreach (Socket client in clients)
+                client.Dispose();
+            using var last = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            await last.ConnectAsync(listener.EndPoint);
+            await (await next.WaitAsync(Limit))!.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task RingThatFailed_IsLeftOut_AndTheOthersStillShareTheConnections()
+    {
+        if (!Ring.IsSupported) return;
+
+        IoUringConnectionListener? first = null;
+        int failing = 0;
+        IoUringMultiListener.WorkerCreatedForTests = ring =>
+        {
+            if (Interlocked.CompareExchange(ref first, ring, null) == null)
+                ring.IoLoopIterationHook = () => { if (Volatile.Read(ref failing) != 0) throw new InvalidOperationException("injected"); };
+        };
+        IoUringMultiListener listener;
+        try { listener = await BindAsync(reusePort: true, maxConnections: 256, rings: 4); }
+        finally { IoUringMultiListener.WorkerCreatedForTests = null; }
+        var clients = new List<Socket>();
+        try
+        {
+            Volatile.Write(ref failing, 1);
+            first!.WakeIoLoopForTests();
+            await first.IoLoopStopped.WaitAsync(Limit);
+
+            // The first four belong together on the first ring that works, whoever accepts them.
+            for (int i = 0; i < 4; i++)
+            {
+                var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                clients.Add(client);
+                await client.ConnectAsync(listener.EndPoint);
+                (await listener.AcceptAsync().AsTask().WaitAsync(Limit)).Should().NotBeNull();
+            }
+
+            Workers(listener).Select(static ring => ring.ActiveConnectionCountForTests).Should().Equal(0, 4, 0, 0);
+        }
+        finally
+        {
+            foreach (Socket client in clients)
+                client.Dispose();
+            await listener.DisposeAsync().AsTask().WaitAsync(Limit);
+        }
+    }
+
+    [Fact]
+    public async Task UnbindWhileConnectionsWaitForABusyRing_ClosesThem_AndGivesTheirPlacesBack()
+    {
+        if (!Ring.IsSupported) return;
+
+        using var hold = new ManualResetEventSlim(true);
+        using var held = new ManualResetEventSlim(false);
+        IoUringConnectionListener? first = null;
+        IoUringMultiListener.WorkerCreatedForTests = ring =>
+        {
+            if (Interlocked.CompareExchange(ref first, ring, null) == null)
+            {
+                ring.IoLoopIterationHook = () =>
+                {
+                    if (hold.IsSet) return;
+                    held.Set();
+                    hold.Wait();
+                };
+            }
+        };
+        IoUringMultiListener listener;
+        try { listener = await BindAsync(reusePort: true, maxConnections: 256, rings: 2); }
+        finally { IoUringMultiListener.WorkerCreatedForTests = null; }
+        var clients = new List<Socket>();
+        try
+        {
+            hold.Reset();
+            first!.WakeIoLoopForTests();
+            held.Wait(Limit).Should().BeTrue();
+            // The other ring hands over what it accepts, because the first ring looks idle. (Half of them go to the first directly.)
+            while (first.HandedOverForTests < 2)
+            {
+                var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                clients.Add(client);
+                await client.ConnectAsync(listener.EndPoint);
+                await Task.Delay(5);
+            }
+
+            Task unbind = listener.UnbindAsync().AsTask();
+            hold.Set();
+            await unbind.WaitAsync(Limit);
+
+            first.HandedOverForTests.Should().Be(0);
+            foreach (Socket client in clients)
+            {
+                try { (await client.ReceiveAsync(new byte[1]).WaitAsync(Limit)).Should().Be(0); }
+                catch (SocketException) { }
+            }
+            await Conformance.TransportHarness.WaitUntilAsync(() => first.AdmittedForTests == 0, "every place is given back");
+        }
+        finally
+        {
+            hold.Set();
+            foreach (Socket client in clients)
+                client.Dispose();
+            await listener.DisposeAsync().AsTask().WaitAsync(Limit);
+        }
+    }
+
     [Fact]
     public async Task StoppingWhileRingsHandConnectionsOver_LeavesNoneOpen()
     {
@@ -413,10 +557,11 @@ public class MultiRingPortSharingTests
                     try
                     {
                         await client.ConnectAsync(listener.EndPoint, stop.Token);
-                        // Whatever happens to the connection, the client must notice.
-                        await client.ReceiveAsync(new byte[1], stop.Token).AsTask().WaitAsync(Limit);
                     }
-                    catch (Exception ex) when (ex is SocketException or OperationCanceledException) { }
+                    catch (Exception ex) when (ex is SocketException or OperationCanceledException) { continue; }
+                    // Whatever happens to the connection, the client must notice, also after the listener is gone.
+                    try { await client.ReceiveAsync(new byte[1]).WaitAsync(Limit); }
+                    catch (SocketException) { }
                 }
             }))];
             await Task.Delay(30);
@@ -424,15 +569,17 @@ public class MultiRingPortSharingTests
             await listener.UnbindAsync();
             await accept.WaitAsync(Limit);
             await listener.DisposeAsync().AsTask().WaitAsync(Limit);
-            await Task.Delay(20);
             stop.Cancel();
             await Task.WhenAll(connecting).WaitAsync(Limit);
 
-            Workers(listener).Should().OnlyContain(ring => ring.HandedOverForTests == 0 && ring.ActiveConnectionCountForTests == 0);
+            Workers(listener).Should().OnlyContain(ring => ring.HandedOverForTests == 0 && ring.ActiveConnectionCountForTests == 0 && ring.AdmittedForTests == 0);
         }
     }
 
-    private static async Task<IoUringMultiListener> BindAsync(bool? reusePort, int maxConnections = 64, int rings = 2)
+    private static async Task<IoUringMultiListener> BindAsync(bool? reusePort, int maxConnections = 64, int rings = 2) =>
+        (IoUringMultiListener)await CreateFactory(reusePort, maxConnections, rings).BindAsync(new IPEndPoint(IPAddress.Loopback, 0));
+
+    private static IoUringTransportFactory CreateFactory(bool? reusePort, int maxConnections, int rings)
     {
         var options = new IoUringTransportOptions
         {
@@ -442,11 +589,10 @@ public class MultiRingPortSharingTests
         };
         if (reusePort is { } value)
             options.EnableReusePort = value;
-        var factory = new IoUringTransportFactory(
+        return new IoUringTransportFactory(
             Options.Create(TestTransport.Apply(options)),
             Options.Create(new SocketTransportOptions()),
             NullLoggerFactory.Instance);
-        return (IoUringMultiListener)await factory.BindAsync(new IPEndPoint(IPAddress.Loopback, 0));
     }
 
     private static IoUringConnectionListener[] Workers(IoUringMultiListener listener) =>

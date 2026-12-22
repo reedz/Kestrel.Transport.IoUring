@@ -124,8 +124,11 @@ An accepted connection has exactly one holder: the ring that accepted it, the qu
 listener, that ring's parked queue, the ring's accept channel, the forwarder, the merged
 channel, or the application. Taking it out of a queue transfers it.
 
-* A ring takes descriptors over only while its loop runs. It closes what is still queued when the loop ends, and a ring that handed one
-  over looks again afterwards, so none stays behind. A ring that is unbinding closes them, like connections it accepts itself.
+* A connection gets its place within `MaxConnections` on the ring that accepts it. The place goes with the descriptor when that is handed
+  over, and is given back by whoever closes it.
+* A ring takes descriptors over only while it accepts connections itself, and at most 32 may wait for it, so that a ring that is stuck
+  does not collect them. It closes what is still queued when it stops accepting or its loop ends, and a ring that handed one over looks
+  again afterwards, so none stays behind.
 * Unbind (owner): connections in the parked queue are aborted and disposed. A connection accepted concurrently, which finds
   the channel completed, is treated the same way. Entries already in the channel can still be accepted, then `AcceptAsync`
   returns null.

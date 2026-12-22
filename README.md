@@ -63,13 +63,13 @@ use `services.AddIoUringTransport(...)`.
 | Option | Default | Description |
 |---|---:|---|
 | `RingSize` | 1024 | SQ/CQ depth; power of two, maximum 32768. |
-| `BufferRingSize` | 0 (auto) | Receive buffers per ring; power of two. 0 starts with 256 and adds more whenever all of them are in use, up to a limit derived from `MaxConnections` (1024-4096). |
+| `BufferRingSize` | 0 (auto) | Receive buffers per ring; power of two. 0 starts with 64 and adds more whenever all of them are in use, up to 4096 per ring and an eighth of the memory available to the process. |
 | `ReceiveBufferSize` | 0 (auto) | Bytes per receive buffer. 0 means 16 KB for the buffers a ring's connections share, and 2 KB on kernels where every connection needs its own. |
-| `MaxConnections` | 16384 | Simultaneous connection limit for the listener, shared by all of its rings (one admission count, so an uneven spread of connections cannot make one ring refuse connections while another has room). |
+| `MaxConnections` | unlimited | Simultaneous connection limit for the listener, shared by all of its rings; excess connections are closed at once. Kestrel's `Limits.MaxConcurrentConnections` is usually the better limit. |
 | `AcceptQueueCapacity` | 1024 | Accepted connections waiting for Kestrel. When it is full the transport pauses accepting (clients wait in the listen backlog) instead of aborting connections. |
 | `ThreadCount` | 0 (auto) | Rings, each with its own IO thread. 0 means three for every four processors, at most 16. Connections are spread evenly over them; a few connections use only a few rings. With more than one, each ring binds its own `SO_REUSEPORT` socket by default (see `EnableReusePort`); an explicit port is first checked with an exclusive bind, so a second instance fails with Kestrel's "address already in use" like a single-ring listener. |
-| `EnableReusePort` | `true` | With more than one ring: per-ring `SO_REUSEPORT` sockets, the kernel spreading connections by hash (multishot accept per ring). Any process running as the same user can join an `SO_REUSEPORT` group later and receive connections. `false` makes the rings accept from one exclusively bound socket that nothing else can join, with one single-shot accept per ring, which absorbs bursts of new connections much more slowly (see `docs/KNOWN-ISSUES.md`). |
-| `EnableMultishotAccept` | `true` | Multishot accept with kernel fallback. Not used by the rings of a multi-ring listener with `EnableReusePort=false`. |
+| `EnableReusePort` | `true` | With more than one ring: each ring accepts from its own `SO_REUSEPORT` socket. Any process running as the same user can join an `SO_REUSEPORT` group later and receive connections. `false` makes the rings accept from one exclusively bound socket that nothing else can join, which absorbs bursts of new connections much more slowly (see `docs/KNOWN-ISSUES.md`). |
+| `EnableMultishotAccept` | `true` | One accept request for many connections. Only used on Linux 6.15 and later, because older kernels can lose connections (see `docs/KNOWN-ISSUES.md`), and not with several rings and `EnableReusePort=false`. |
 | `EnableBufferRing` | `true` | Provided-buffer multishot receive. |
 | `EnableRegisteredFiles` | `false` | Fixed-file table; adds synchronous updates on connection churn. |
 | `UnsafeInlineScheduling` | `false` | Runs the application on the ring's IO thread instead of the ThreadPool. Saves a thread switch per request, but one request that blocks or computes for long holds up every connection of its ring. |
@@ -85,8 +85,8 @@ polls for work) are off. `Bindings[..].SetupFlags` shows what the kernel accepte
 The `SocketTransportOptions` settings that mean the same thing here are honoured: `NoDelay` (default `true`),
 `Backlog` (unless `ListenBacklog` is set explicitly), and `MaxReadBufferSize` / `MaxWriteBufferSize` (the input and
 output pipe limits; `null` means unlimited). If `MaxWriteBufferSize` has its default of 64 KB, this transport uses 128 KB, which made
-large responses up to 40% faster; any other value applies as it is. Configure them with
-`services.Configure<SocketTransportOptions>(...)`. Socket-specific settings such as `IOQueueCount`,
+large responses up to 40% faster; any other value applies as it is. A custom `CreateBoundListenSocket` is used as well; several rings
+then share the socket it returns. Configure them with `services.Configure<SocketTransportOptions>(...)`. Socket-specific settings such as `IOQueueCount`,
 `WaitForDataBeforeAllocatingBuffer` and `UnsafePreferInlineScheduling` do not apply; see `UnsafeInlineScheduling`.
 
 ### Shutdown
@@ -116,10 +116,23 @@ foreach (var b in factory.Bindings)
 Set `RequireIoUring = true` in benchmarks and tests so a host that blocks io_uring fails loudly. Kestrel gives
 endpoints that io_uring never serves, such as Unix domain sockets, to SocketTransport directly; they are not listed.
 
-Diagnostics can be enabled with `LogPoolStatsInterval` or the
-`IOURING_LOG_POOL_STATS_INTERVAL` environment variable. `IOURING_SPIN_COUNT`
-controls optional completion polling before the IO thread parks.
-`IOURING_FORCE_FALLBACK=1` forces SocketTransport for fallback testing.
+`IOURING_FORCE_FALLBACK=1` forces SocketTransport for fallback testing. `IOURING_SPIN_COUNT` controls optional completion
+polling before the IO thread waits.
+
+### Metrics
+
+The meter `Kestrel.Transport.IoUring` covers all listeners of the process; `dotnet-counters` and OpenTelemetry can read it.
+Kestrel's own meter has connections and requests. These are worth an alert:
+
+| Instrument | Meaning |
+|---|---|
+| `iouring.connections.rejected` | Connections closed because `MaxConnections` was reached. |
+| `iouring.accept.pauses` | A ring stopped accepting because Kestrel had not taken the connections it had accepted. |
+| `iouring.receive.aborts` | Connections aborted because too much received data was waiting for applications that do not read. |
+| `iouring.rings.quarantined` | Rings that did not become idle at shutdown and are kept with their memory. |
+
+`iouring.connections`, `iouring.receive.buffers`, `iouring.receive.buffers.exhausted`, `iouring.receive.waiting` and
+`iouring.receive.retries` show how busy the rings are.
 
 ## Architecture
 

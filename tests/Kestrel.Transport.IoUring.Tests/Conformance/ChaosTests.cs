@@ -94,11 +94,12 @@ public class ChaosTests
             int clientSeed = random.Next();
             Task[] clients = Enumerable.Range(0, 24).Select(worker => Task.Run(async () =>
             {
-                while (Environment.TickCount64 < deadline)
+                do
                 {
                     int id = Interlocked.Increment(ref nextId);
                     await RunClientAsync(t, id, new Random(unchecked(clientSeed + id)), failures, active);
                 }
+                while (Environment.TickCount64 < deadline);
             })).ToArray();
             await Task.WhenAll(clients).WaitAsync(TimeSpan.FromSeconds(60));
             await Task.WhenAll(servers).WaitAsync(TimeSpan.FromSeconds(60));
@@ -106,7 +107,6 @@ public class ChaosTests
             await acceptLoop.WaitAsync(Limit);
             // And the ones accepted while waiting.
             await Task.WhenAll(servers).WaitAsync(TimeSpan.FromSeconds(60));
-            nextId.Should().BeGreaterThan(0);
         }
         catch (Exception ex)
         {
@@ -135,9 +135,12 @@ public class ChaosTests
         }
     }
 
-    private static string TcpState(IoUringConnection connection)
+    private static string TcpState(IoUringConnection connection) => TcpState((System.Net.IPEndPoint)connection.RemoteEndPoint!);
+
+    /// <summary>Both ends of a loopback connection, as the kernel sees them.</summary>
+    private static string TcpState(System.Net.IPEndPoint clientEndPoint)
     {
-        string port = ((System.Net.IPEndPoint)connection.RemoteEndPoint!).Port.ToString("X4");
+        string port = clientEndPoint.Port.ToString("X4");
         return string.Join(" / ", File.ReadLines("/proc/net/tcp").Where(line => line.Contains($":{port} ", StringComparison.Ordinal)).Select(line => line[..60].Trim()));
     }
 
@@ -380,7 +383,9 @@ public class ChaosTests
         }
         catch (OperationCanceledException)
         {
-            failures.Enqueue($"client {id}: the server never ended the connection");
+            string server = active.Where(pair => pair.Key is ConnectionContext c && Equals(c.RemoteEndPoint, client.LocalEndPoint)).Select(static pair => pair.Value()).FirstOrDefault()
+                ?? "is not serving it";
+            failures.Enqueue($"client {id}: the server never ended the connection; {stage}, tcp {TcpState((System.Net.IPEndPoint)client.LocalEndPoint!)}; the server {server}");
         }
         catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
         {

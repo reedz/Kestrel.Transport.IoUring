@@ -91,6 +91,17 @@ internal static class IoUringKernelFeatures
     internal static bool ShouldUseBufferRing(bool enabled, Version? kernel) =>
         enabled && kernel is not null && kernel >= MultishotRecvMinimum;
 
+    /// <summary>
+    /// Multishot accept (Linux 5.19) loses connections before 6.15: if the completion queue is full when a connection is waiting
+    /// already, the kernel accepts it but reports <c>ECANCELED</c> instead of its descriptor. The client waits for ever, and the
+    /// descriptor leaks. Fixed by "io_uring/net: fix accept multishot handling", also in later 6.x stable releases, which a version
+    /// cannot tell apart. Those use single-shot accepts too: they are not affected, and as fast.
+    /// </summary>
+    internal static readonly Version MultishotAcceptMinimum = new(6, 15);
+
+    internal static bool ShouldUseMultishotAccept(bool enabled, Version? kernel) =>
+        enabled && kernel is not null && kernel >= MultishotAcceptMinimum;
+
     /// <summary>The running Linux kernel version, or null when it cannot be determined.</summary>
     internal static Version? CurrentKernel()
     {

@@ -278,10 +278,18 @@ public class ListenerTeardownTests
         using var hold = new ManualResetEventSlim(true);
         using var held = new ManualResetEventSlim(false);
         var pool = new StickingPool();
-        var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1, MemoryPoolFactory = () => pool });
+        // Without DEFER_TASKRUN, so that receives finish while the loop is held.
+        var options = TestTransport.Apply(new IoUringTransportOptions
+        {
+            ThreadCount = 1,
+            MemoryPoolFactory = () => pool,
+            EnableSingleIssuer = false,
+            EnableDeferTaskRun = false,
+        });
+        var ring = new Ring((uint)options.EffectiveRingSize, options.SetupFlags);
         var listener = new IoUringConnectionListener(
             new IPEndPoint(IPAddress.Loopback, 0),
-            new Ring((uint)options.EffectiveRingSize, options.SetupFlags),
+            ring,
             options,
             NullLogger<IoUringConnectionListener>.Instance)
         {
@@ -311,11 +319,16 @@ public class ListenerTeardownTests
             hold.Reset();
             listener.WakeIoLoopForTests();
             held.Wait(Limit).Should().BeTrue();
+            uint before = ring.AvailableCompletions;
             await first.SendAsync(new byte[100]);
+            await Conformance.TransportHarness.WaitUntilAsync(() => ring.AvailableCompletions > before, "the first receive has finished");
+            before = ring.AvailableCompletions;
             await second.SendAsync(new byte[100]);
+            await Conformance.TransportHarness.WaitUntilAsync(() => ring.AvailableCompletions > before, "the second receive has finished");
             pool.StickOnRent = 2;
             hold.Set();
             pool.Stuck.Wait(Limit).Should().BeTrue();
+            read.IsCompleted.Should().BeFalse("the loop has not handed it over yet");
 
             await listener.DisposeAsync().AsTask().WaitAsync(Limit);
 

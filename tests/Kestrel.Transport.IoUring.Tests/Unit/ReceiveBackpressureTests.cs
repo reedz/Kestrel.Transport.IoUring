@@ -23,7 +23,8 @@ public class ReceiveBackpressureTests
         IoUringPipeScheduler? scheduler = null,
         ReceiveBudget? budget = null,
         PipeScheduler? applicationScheduler = null,
-        System.Buffers.MemoryPool<byte>? memoryPool = null)
+        System.Buffers.MemoryPool<byte>? memoryPool = null,
+        long maxReadBufferSize = PauseThreshold)
     {
         var connection = new IoUringConnection(
             connectionId: 0,
@@ -38,6 +39,7 @@ public class ReceiveBackpressureTests
             logger: NullLogger.Instance,
             useBufferRing: true,
             memoryPool: memoryPool,
+            maxReadBufferSize: maxReadBufferSize,
             receiveBudget: budget)
         {
             Generation = 1,
@@ -82,6 +84,19 @@ public class ReceiveBackpressureTests
         }
         input.TryRead(out result).Should().BeTrue();
         result.Buffer.Length.Should().Be(64 * 1024);
+    }
+
+    [Fact]
+    public void DataThatArrivedTogether_StillPausesAtTheConfiguredLimit()
+    {
+        if (!Ring.IsSupported) return;
+        using var ring = new Ring(64);
+        var connection = CreateConnection(ring, maxReadBufferSize: 2 * ReceiveBufferSize);
+        var chunk = new byte[ReceiveBufferSize];
+
+        connection.OnReceived(chunk, moreFollows: true).Should().Be(IoUringConnection.RecvOutcome.Continue);
+        connection.OnReceived(chunk, moreFollows: true).Should().Be(IoUringConnection.RecvOutcome.Deferred, "the application does not read");
+        connection.RecvRearmPending.Should().BeTrue();
     }
 
     [Fact]

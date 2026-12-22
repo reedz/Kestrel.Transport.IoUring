@@ -87,7 +87,7 @@ public class AcceptAdmissionTests
             options,
             NullLogger<IoUringConnectionListener>.Instance);
         listener.Bind(options.ListenBacklog);
-        long pausesBefore = Interlocked.Read(ref IoUringConnectionListener.s_acceptPauses);
+        long pausesBefore = Diagnostics.TransportMetrics.AcceptPausesForTests;
         var clients = new List<TcpClient>();
         try
         {
@@ -96,10 +96,10 @@ public class AcceptAdmissionTests
             for (int i = 0; i < 6; i++)
                 clients.Add(await ConnectAsync(listener));
             var deadline = DateTime.UtcNow + Limit;
-            while (Interlocked.Read(ref IoUringConnectionListener.s_acceptPauses) <= pausesBefore &&
+            while (Diagnostics.TransportMetrics.AcceptPausesForTests <= pausesBefore &&
                    DateTime.UtcNow < deadline)
                 await Task.Delay(20);
-            Interlocked.Read(ref IoUringConnectionListener.s_acceptPauses).Should().BeGreaterThan(pausesBefore);
+            Diagnostics.TransportMetrics.AcceptPausesForTests.Should().BeGreaterThan(pausesBefore);
 
             for (int i = 0; i < 6; i++)
                 await ExchangeAsync(listener, clients[i]);

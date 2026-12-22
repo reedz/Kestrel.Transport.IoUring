@@ -130,6 +130,24 @@ public class TransportActivationTests
     }
 
     [Fact]
+    public async Task Bind_WhenTheHostForbidsEnteringTheRing_FallsBack()
+    {
+        if (!Ring.IsSupported) return;
+
+        const int EPERM = 1;
+        var factory = CreateFactory(
+            new IoUringTransportOptions { ThreadCount = 1 },
+            isSupported: () => true,
+            createRing: (entries, flags) => new Ring(entries, flags, static (_, _, _, _) => Ring.EnterInvocationResult.Failure(EPERM)));
+
+        await using var listener = await factory.BindAsync(LoopbackAnyPort());
+
+        var binding = factory.Bindings.Should().ContainSingle().Subject;
+        binding.Mode.Should().Be(IoUringBindingMode.SocketFallback);
+        binding.FallbackReason.Should().Contain("io_uring_enter");
+    }
+
+    [Fact]
     public async Task Bind_UnixDomainSocket_FallsBackEvenWhenRequired()
     {
         string path = Path.Combine(Path.GetTempPath(), $"iouring-activation-{Guid.NewGuid():N}.sock");

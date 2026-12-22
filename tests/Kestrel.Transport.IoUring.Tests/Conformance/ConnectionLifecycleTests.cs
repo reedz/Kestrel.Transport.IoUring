@@ -76,7 +76,8 @@ public class ConnectionLifecycleTests
         {
             var (client, server) = await t.ConnectPairAsync();
             Task<(long Bytes, Exception? Error)> app = ReadAndAbortAsync(server); // its read is waiting when this returns
-            await client.SendAsync(new byte[32 * 1024]);
+            // More than the application is given at once.
+            await client.SendAsync(new byte[160 * 1024]);
 
             var (bytes, error) = await app.WaitAsync(Limit);
             bytes.Should().Be(0);

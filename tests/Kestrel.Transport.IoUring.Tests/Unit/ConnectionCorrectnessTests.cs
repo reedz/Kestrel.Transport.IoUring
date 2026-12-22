@@ -180,7 +180,6 @@ public class ConnectionCorrectnessTests
             MaxConnections = 11,
             ListenBacklog = 123,
             AcceptQueueCapacity = 45,
-            LogPoolStatsInterval = 6,
             ReceiveBufferSize = 4096,
             ThreadCount = 3,
             EnableSqPoll = true,
@@ -202,7 +201,6 @@ public class ConnectionCorrectnessTests
         worker.BufferRingConnectionShare.Should().Be(4);
         worker.ListenBacklog.Should().Be(options.ListenBacklog);
         worker.AcceptQueueCapacity.Should().Be(options.AcceptQueueCapacity);
-        worker.LogPoolStatsInterval.Should().Be(options.LogPoolStatsInterval);
         worker.ReceiveBufferSize.Should().Be(options.ReceiveBufferSize);
         worker.ThreadCount.Should().Be(1);
         worker.EnableSqPoll.Should().Be(options.EnableSqPoll);

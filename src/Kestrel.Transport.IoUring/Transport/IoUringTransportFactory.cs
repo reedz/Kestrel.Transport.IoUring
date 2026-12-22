@@ -63,6 +63,7 @@ public sealed class IoUringTransportFactory :
         _options = options.Value;
         _socketOptions = socketOptions.Value;
         _loggerFactory = loggerFactory;
+        Diagnostics.TransportMetrics.Initialize();
         _logger = loggerFactory.CreateLogger<IoUringTransportFactory>();
         _isSupported = isSupported ?? (() => Ring.IsSupported);
         _createRing = createRing ?? ((entries, flags) => new Ring(entries, flags));
@@ -112,7 +113,8 @@ public sealed class IoUringTransportFactory :
                 cancellationToken).ConfigureAwait(false);
         }
 
-        if (listenerOptions.ThreadCount > 1)
+        // An application's own listening socket is lent to however many rings there are.
+        if (listenerOptions.ThreadCount > 1 || listenerOptions.CreateListenSocket != null)
         {
             _logger.LogInformation("Starting io_uring transport with {ThreadCount} rings.", listenerOptions.ThreadCount);
             try

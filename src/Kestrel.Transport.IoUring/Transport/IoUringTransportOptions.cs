@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using Kestrel.Transport.IoUring.Native;
 using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
 
@@ -11,8 +13,11 @@ public sealed class IoUringTransportOptions
     /// <summary>Depth of the io_uring submission and completion queues (must be a power of two).</summary>
     public int RingSize { get; set; } = 1024;
 
-    /// <summary>Maximum number of simultaneous connections. Excess connections are rejected.</summary>
-    public int MaxConnections { get; set; } = 16384;
+    /// <summary>
+    /// Maximum number of simultaneous connections of a listener; excess connections are closed at once. Unlimited by default, as with
+    /// SocketTransport. Kestrel's <c>Limits.MaxConcurrentConnections</c> is the better limit for an application.
+    /// </summary>
+    public int MaxConnections { get; set; } = int.MaxValue;
 
     private const int DefaultListenBacklog = 512;
     private int? _listenBacklog;
@@ -31,6 +36,7 @@ public sealed class IoUringTransportOptions
 
     // Taken from SocketTransportOptions by ResolveWith; the defaults are SocketTransportOptions' defaults.
     internal bool NoDelay { get; set; } = true;
+    internal Func<EndPoint, Socket>? CreateListenSocket { get; set; } // null: the default
     internal long? MaxReadBufferSize { get; set; } = 1024 * 1024;
     internal long? MaxWriteBufferSize { get; set; } = DefaultMaxWriteBufferSize;
 
@@ -75,6 +81,8 @@ public sealed class IoUringTransportOptions
         if (!IsListenBacklogSet)
             resolved._listenBacklog = socketOptions.Backlog;
         resolved.NoDelay = socketOptions.NoDelay;
+        if (socketOptions.CreateBoundListenSocket != SocketTransportOptions.CreateDefaultBoundListenSocket)
+            resolved.CreateListenSocket = socketOptions.CreateBoundListenSocket;
         resolved.MaxReadBufferSize = socketOptions.MaxReadBufferSize;
         resolved.MaxWriteBufferSize = socketOptions.MaxWriteBufferSize == SocketTransportMaxWriteBufferSize
             ? DefaultMaxWriteBufferSize
@@ -86,14 +94,6 @@ public sealed class IoUringTransportOptions
 
     /// <summary>Capacity of the internal accept channel (buffered accepted-connection queue).</summary>
     public int AcceptQueueCapacity { get; set; } = 1024;
-
-    /// <summary>
-    /// When &gt; 0, opt-in periodic logging of send-path diagnostic counters
-    /// (Pin/Unpin rate, outstanding pinned bytes, short-send resubmits, etc.).
-    /// Used during Round-3 perf work to validate the NativeSendArena lands its
-    /// POH reduction; default 0 (disabled, zero-cost).
-    /// </summary>
-    public int LogPoolStatsInterval { get; set; } = 0;
 
     /// <summary>
     /// Size in bytes of a receive buffer, which is what one receive can deliver at most. <c>0</c>, the default, means 16 KB if a ring's
@@ -186,15 +186,15 @@ public sealed class IoUringTransportOptions
     public bool EnableRegisteredFiles { get; set; }
 
     /// <summary>
-    /// Number of receive buffers per ring (a power of two), or <c>0</c>, the default: 256 at first, and more whenever all of them are
-    /// in use, up to a limit derived from <see cref="MaxConnections"/> (between 1024 and 4096). Every connection that has data
+    /// Number of receive buffers per ring (a power of two), or <c>0</c>, the default: 64 at first, and more whenever all of them are
+    /// in use, up to 4096 (fewer with a small <see cref="MaxConnections"/>) and an eighth of the memory available to the process. Every connection that has data
     /// needs a buffer; if there are too few, receives fail and are repeated, which costs throughput with thousands of busy
     /// connections.
     /// </summary>
     public int BufferRingSize { get; set; }
 
     /// <summary>How many of <see cref="EffectiveBufferRingSize"/> buffers a ring starts with.</summary>
-    internal int InitialReceiveBuffers => BufferRingSize != 0 ? BufferRingSize : 256;
+    internal int InitialReceiveBuffers => BufferRingSize != 0 ? BufferRingSize : 64;
 
     /// <summary>
     /// Runs the application on the ring's IO thread instead of the ThreadPool. This saves a thread switch per request, but
@@ -282,14 +282,11 @@ public sealed class IoUringTransportOptions
                 "SocketTransportOptions.MaxWriteBufferSize cannot be negative (null or 0 means unlimited).");
         if (AcceptQueueCapacity < 1)
             throw new ArgumentOutOfRangeException(nameof(AcceptQueueCapacity), "AcceptQueueCapacity must be positive.");
-        if (ReceiveBufferSize < 0)
-            throw new ArgumentOutOfRangeException(nameof(ReceiveBufferSize), "ReceiveBufferSize must be 0 (automatic) or positive.");
+        if (ReceiveBufferSize < 0 || ReceiveBufferSize > Array.MaxLength)
+            throw new ArgumentOutOfRangeException(nameof(ReceiveBufferSize), "ReceiveBufferSize must be 0 (automatic) or a possible array length.");
         if (ThreadCount < 0 || ThreadCount > MaxConnections)
             throw new ArgumentOutOfRangeException(nameof(ThreadCount),
                 "ThreadCount must be 0 (automatic) or a positive number no greater than MaxConnections.");
-        if (LogPoolStatsInterval < 0)
-            throw new ArgumentOutOfRangeException(nameof(LogPoolStatsInterval),
-                "LogPoolStatsInterval cannot be negative.");
         if (BufferRingSize < 0 ||
             (BufferRingSize != 0 && (BufferRingSize > MaxRingEntries || !IsPowerOfTwo(BufferRingSize))))
             throw new ArgumentOutOfRangeException(nameof(BufferRingSize),

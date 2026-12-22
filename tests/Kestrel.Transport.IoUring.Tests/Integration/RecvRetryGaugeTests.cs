@@ -56,9 +56,9 @@ public class RecvRetryGaugeTests
             return;
         }
 
-        long baseline = RecvDiagnostics.RecvRetryDepth;
+        long baseline = TransportMetrics.ReceiveRetriesForTests;
         long activeBefore = Volatile.Read(ref IoUringConnectionListener.s_activeConnections);
-        RecvDiagnostics.ResetRecvRetryHighWaterForTests();
+        TransportMetrics.ResetReceiveRetriesHighWaterForTests();
         var clients = new List<TcpClient>(connections);
         try
         {
@@ -89,9 +89,9 @@ public class RecvRetryGaugeTests
             Volatile.Write(ref parkRequested, 0);
             release.Set();
 
-            while (RecvDiagnostics.RecvRetryDepthHighWater <= baseline && DateTime.UtcNow < deadline)
+            while (TransportMetrics.ReceiveRetriesHighWaterForTests <= baseline && DateTime.UtcNow < deadline)
                 await Task.Delay(20);
-            RecvDiagnostics.RecvRetryDepthHighWater.Should().BeGreaterThan(baseline);
+            TransportMetrics.ReceiveRetriesHighWaterForTests.Should().BeGreaterThan(baseline);
         }
         finally
         {
@@ -102,6 +102,6 @@ public class RecvRetryGaugeTests
                 client.Dispose();
         }
 
-        RecvDiagnostics.RecvRetryDepth.Should().Be(baseline, "no entry outlives its listener");
+        TransportMetrics.ReceiveRetriesForTests.Should().Be(baseline, "no entry outlives its listener");
     }
 }

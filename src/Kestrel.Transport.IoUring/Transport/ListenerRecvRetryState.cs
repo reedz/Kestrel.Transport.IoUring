@@ -213,7 +213,7 @@ internal sealed class ListenerRecvRetryState
         _budgetLimited = budgetLimited && _recvRetrySet.Count != 0;
     }
 
-    private void RemoveRecvCancelRetry(long connectionId)
+    internal void RemoveRecvCancelRetry(long connectionId)
     {
         _recvCancelRetrySet.Remove(connectionId);
         _recvCancelRetryOrigins.Remove(connectionId);

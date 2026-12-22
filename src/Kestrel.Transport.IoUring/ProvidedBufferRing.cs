@@ -21,6 +21,7 @@ internal sealed unsafe class ProvidedBufferRing : IDisposable
     private readonly int _bufferSize;
     private readonly int _ringEntries;
     private readonly int _mask;
+    private readonly ReceiveBufferMemory _memory;
     private readonly nint _buffers;
     private readonly nuint _buffersSize;
     private readonly nint _ringMem;
@@ -36,8 +37,11 @@ internal sealed unsafe class ProvidedBufferRing : IDisposable
     /// <summary>How many buffers are in use, by the kernel or being processed.</summary>
     public int Count { get; private set; }
 
-    public ProvidedBufferRing(int ringFd, ushort bgid, int ringEntries, int bufferSize, int initialBuffers = int.MaxValue)
+    public ProvidedBufferRing(
+        int ringFd, ushort bgid, int ringEntries, int bufferSize, int initialBuffers = int.MaxValue, ReceiveBufferMemory? memory = null)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(initialBuffers, 1);
+        _memory = memory ?? new ReceiveBufferMemory(long.MaxValue);
         if (ringEntries < 1 ||
             ringEntries > IoUringTransportOptions.MaxRingEntries ||
             (ringEntries & (ringEntries - 1)) != 0)
@@ -45,7 +49,7 @@ internal sealed unsafe class ProvidedBufferRing : IDisposable
             throw new ArgumentOutOfRangeException(nameof(ringEntries),
                 $"ringEntries must be a power of two between 1 and {IoUringTransportOptions.MaxRingEntries}.");
         }
-        if (bufferSize < 1 || (long)ringEntries * bufferSize > Array.MaxLength)
+        if (bufferSize < 1 || (long)ringEntries * bufferSize > int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(bufferSize));
 
         _ringFd = ringFd;
@@ -101,16 +105,19 @@ internal sealed unsafe class ProvidedBufferRing : IDisposable
             throw new InvalidOperationException($"IORING_REGISTER_PBUF_RING failed: {errno}");
         }
 
-        AddBuffers(Math.Min(initialBuffers, ringEntries));
+        initialBuffers = Math.Min(initialBuffers, ringEntries);
+        _memory.Add((long)initialBuffers * bufferSize);
+        AddBuffers(initialBuffers);
     }
 
-    /// <summary>Gives the kernel twice as many buffers. False if it has all of them already.</summary>
+    /// <summary>Gives the kernel twice as many buffers. False if it has all of them already, or memory is short.</summary>
     public bool Grow()
     {
-        if (Count == _ringEntries)
+        int added = Math.Min(Count, _ringEntries - Count);
+        if (added == 0 || !_memory.TryAdd((long)added * _bufferSize))
             return false;
 
-        AddBuffers(Math.Min(Count, _ringEntries - Count));
+        AddBuffers(added);
         return true;
     }
 
@@ -174,5 +181,6 @@ internal sealed unsafe class ProvidedBufferRing : IDisposable
         }
         Libc.munmap(_ringMem, _ringMemSize);
         Libc.munmap(_buffers, _buffersSize);
+        _memory.Release((long)Count * _bufferSize);
     }
 }

@@ -35,6 +35,8 @@ Breaking changes
 - Connections end the way they do with the socket transport. A reset by the peer or a failed receive ends the input with
   an exception instead of a normal end of data, and an aborted connection is reset (RST) instead of closed (FIN), so that neither
   side takes a truncated message for a complete one.
+- MaxConnections is unlimited by default, as with the socket transport.
+- LogPoolStatsInterval and IOURING_LOG_POOL_STATS_INTERVAL are gone; the meter Kestrel.Transport.IoUring replaces them.
 
 Fixes
 - A response could be written into memory that already belonged to another connection when the peer closed its side while the
@@ -42,8 +44,11 @@ Fixes
 - Reads that never finished after the application completed its output, or while it drained a large upload.
 - ConnectionClosed did not fire in some cases, and its callbacks could stall or deadlock the ring. They now run on the ThreadPool.
 - Connections still waiting to be accepted at shutdown were left open.
+- Linux before 6.15 can lose connections that a multishot accept takes; single-shot accepts are used there.
 - A log provider that throws no longer ends the process.
-- Data received for connections that are not reading is limited across the process.
+- Data received for connections that are not reading is limited across the process, and so is the memory of the receive buffers.
+- Where io_uring rings can be created but not used, as some seccomp profiles have it, the socket transport takes over.
+- SocketTransportOptions.CreateBoundListenSocket is honoured.
 - EnableSingleIssuer, EnableDeferTaskRun and EnableSqPoll work reliably, and are tested.
 - Connections provide IMemoryPoolFeature, IConnectionSocketFeature and the other features of the socket transport.
 

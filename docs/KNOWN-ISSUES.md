@@ -30,26 +30,31 @@ probe showed it; otherwise it was established by independent source reviews.
 * **`EnableReusePort=false` absorbs connection bursts slowly.** The rings then share one exclusively bound socket.
   Accept requests wait on it exclusively and the kernel gives each new connection to the first one queued; a
   multishot accept stays first and took every connection (256 of 256 over two rings, measured), so each ring uses
-  one single-shot accept, which requeues behind its siblings (117-139 of 256 per ring on an idle machine;
-  `SO_REUSEPORT` hashing: 112-144). Unlike a hash, the spread follows scheduling: a ring whose thread runs less
-  re-arms less often (121 of 128 went to one ring once on the loaded test machine). And a single-shot accept takes
+  one single-shot accept, which requeues behind its siblings. The rings then hand connections to each other until they are spread
+  evenly, with either kind of socket. A single-shot accept takes
   one connection per pass of the ring's loop, where a multishot accept empties the listen queue at once. With 4,000
   clients connecting at once on two rings (this VM, 20-90 s plaintext runs, default backlog 512), 6 of 8
   shared-socket runs had requests waiting over 2 s (wrk timeouts, 2 to 1,148 per
   run; maximum latency 0.6-2.0 s) and the listen queue overflowed (up to 5,654 drops per run, resent SYNs); 5
   `SO_REUSEPORT` runs had no errors, no overflows and a 0.22-0.31 s maximum. A backlog of 4,096 removed the
   overflows but not the timeouts (1,247 in one of two runs). Throughput was the same.
-* **Per-ring tables hold the whole limit.** Connection admission is shared, so each ring's slot table (about 20 bytes
-  per slot) and, with `EnableRegisteredFiles`, its fixed-file table are sized for the full `MaxConnections`. A
-  fixed-file table larger than `RLIMIT_NOFILE` cannot be registered and the ring silently runs without registered
-  files.
+* **`EnableRegisteredFiles` covers 16,384 connections per ring.** Connections beyond that use their descriptors. A table larger
+  than `RLIMIT_NOFILE` cannot be registered; the ring then runs without registered files, silently.
+
+## Kernels
+
+* **Multishot accept loses connections before Linux 6.15.** If the completion queue is full when a connection is waiting already,
+  the kernel accepts the connection but reports `ECANCELED` instead of its descriptor: the client waits for ever and the descriptor
+  leaks. Reproduced with a C program without .NET on 6.1, 6.6, 6.12, 6.13 and 6.14.0. The fix ("io_uring/net: fix accept multishot
+  handling") is in 6.15 and in later releases of 6.6, 6.12 and 6.14, which cannot be told apart reliably, so the transport uses
+  single-shot accepts, which are not affected, on everything before 6.15. In the churn benchmark the two are equally fast.
 
 ## Receive path
 
 * **Data received for a paused connection is queued, within limits.** Completions that are already on their way when a connection's
-  input pauses have to be kept: at most `max(8 MiB, CQ entries x receive buffer size)` per connection, and between 16 and 256 MiB
-  for the whole process, depending on its memory. A connection that would exceed either is aborted. SocketTransport has no such
-  limit because it reads only when there is room.
+  input pauses have to be kept: about half a megabyte per connection, on top of the megabyte in its pipe. A connection is aborted if
+  it would exceed `max(8 MiB, CQ entries x receive buffer size)`, or if all of them together would exceed a quarter of the memory
+  available to the process. SocketTransport has no such limit because it reads only when there is room.
 * **Kernels older than 6.0** use single-shot receive by design (5.10-5.19), and kernels older than 5.10 or rings that
   do not implement the transport's opcodes (checked with `IORING_REGISTER_PROBE`) use SocketTransport. CI runs the
   whole suite on the single-shot path (`TEST_IOURING_SINGLESHOT=1`) but on a current kernel; no 5.x kernel has been

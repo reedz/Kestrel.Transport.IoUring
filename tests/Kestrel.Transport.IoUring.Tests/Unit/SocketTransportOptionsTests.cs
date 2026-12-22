@@ -107,6 +107,38 @@ public class SocketTransportOptionsTests
             "an invalid limit must fail at startup, not make every accepted connection fail");
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task CreateBoundListenSocket_IsUsed_AndItsSocketServesEveryRing(int threadCount)
+    {
+        if (!Ring.IsSupported) return;
+
+        Socket? created = null;
+        var socketOptions = new SocketTransportOptions
+        {
+            CreateBoundListenSocket = endPoint =>
+            {
+                created = SocketTransportOptions.CreateDefaultBoundListenSocket(endPoint);
+                created.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                return created;
+            },
+        };
+        var (connection, listener, client) = await AcceptOneAsync(socketOptions, threadCount);
+        try
+        {
+            created.Should().NotBeNull();
+            listener.EndPoint.Should().Be(created!.LocalEndPoint);
+            connection.Features.Get<Microsoft.AspNetCore.Connections.Features.IConnectionSocketFeature>()!.Socket
+                .GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive).Should().NotBe(0, "accepted sockets inherit it");
+        }
+        finally
+        {
+            await CleanupAsync(connection, listener, client);
+        }
+        created.SafeHandle.IsClosed.Should().BeTrue();
+    }
+
     [Fact]
     public async Task SocketBacklog_ReachesListen()
     {
