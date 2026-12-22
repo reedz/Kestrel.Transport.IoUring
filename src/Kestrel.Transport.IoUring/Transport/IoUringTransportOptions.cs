@@ -95,11 +95,15 @@ public sealed class IoUringTransportOptions
     /// </summary>
     public int LogPoolStatsInterval { get; set; } = 0;
 
-    /// <summary>Per-connection receive buffer size in bytes.
-    /// Also controls per-buffer size in the provided buffer ring when EnableBufferRing=true.
-    /// 2 KB is plenty for keep-alive HTTP/1.1 small-payload workloads (Plaintext/JSON);
-    /// raise for upload-heavy workloads. Pinned heap cost = <see cref="BufferRingSize"/> × ReceiveBufferSize × ThreadCount.</summary>
-    public int ReceiveBufferSize { get; set; } = 2048;
+    /// <summary>
+    /// Size in bytes of a receive buffer, which is what one receive can deliver at most. <c>0</c>, the default, means 16 KB if a ring's
+    /// connections share its buffers (<see cref="EnableBufferRing"/>), and 2 KB if every connection has its own. Large buffers make
+    /// uploads much faster.
+    /// </summary>
+    public int ReceiveBufferSize { get; set; }
+
+    internal int GetReceiveBufferSize(bool shared) =>
+        ReceiveBufferSize != 0 ? ReceiveBufferSize : shared ? 16 * 1024 : 2 * 1024;
 
     /// <summary>
     /// Number of rings, each with its own IO thread. <c>0</c>, the default, chooses three rings for every four processors, at
@@ -182,14 +186,15 @@ public sealed class IoUringTransportOptions
     public bool EnableRegisteredFiles { get; set; }
 
     /// <summary>
-    /// Number of buffers in the provided buffer ring (a power of two), or <c>0</c> (the default) to size it from
-    /// <see cref="MaxConnections"/>: the next power of two, between 1024 and 4096. Every ready socket's receive
-    /// takes a buffer, so a ring smaller than the number of active connections makes receives fail with
-    /// <c>ENOBUFS</c> and stalls connections under load; keep this at least as large as the number of
-    /// concurrent connections you expect per ring. Pinned heap cost = buffers × <see cref="ReceiveBufferSize"/>
-    /// × <see cref="ThreadCount"/>.
+    /// Number of receive buffers per ring (a power of two), or <c>0</c>, the default: 256 at first, and more whenever all of them are
+    /// in use, up to a limit derived from <see cref="MaxConnections"/> (between 1024 and 4096). Every connection that has data
+    /// needs a buffer; if there are too few, receives fail and are repeated, which costs throughput with thousands of busy
+    /// connections.
     /// </summary>
     public int BufferRingSize { get; set; }
+
+    /// <summary>How many of <see cref="EffectiveBufferRingSize"/> buffers a ring starts with.</summary>
+    internal int InitialReceiveBuffers => BufferRingSize != 0 ? BufferRingSize : 256;
 
     /// <summary>
     /// Runs the application on the ring's IO thread instead of the ThreadPool. This saves a thread switch per request, but
@@ -254,7 +259,7 @@ public sealed class IoUringTransportOptions
             while (size < wanted)
                 size <<= 1;
 
-            while (size > 1 && (long)size * ReceiveBufferSize > Array.MaxLength)
+            while (size > 1 && (long)size * GetReceiveBufferSize(shared: true) > int.MaxValue)
                 size >>= 1;
             return size;
         }
@@ -277,8 +282,8 @@ public sealed class IoUringTransportOptions
                 "SocketTransportOptions.MaxWriteBufferSize cannot be negative (null or 0 means unlimited).");
         if (AcceptQueueCapacity < 1)
             throw new ArgumentOutOfRangeException(nameof(AcceptQueueCapacity), "AcceptQueueCapacity must be positive.");
-        if (ReceiveBufferSize < 1)
-            throw new ArgumentOutOfRangeException(nameof(ReceiveBufferSize), "ReceiveBufferSize must be positive.");
+        if (ReceiveBufferSize < 0)
+            throw new ArgumentOutOfRangeException(nameof(ReceiveBufferSize), "ReceiveBufferSize must be 0 (automatic) or positive.");
         if (ThreadCount < 0 || ThreadCount > MaxConnections)
             throw new ArgumentOutOfRangeException(nameof(ThreadCount),
                 "ThreadCount must be 0 (automatic) or a positive number no greater than MaxConnections.");
@@ -289,9 +294,9 @@ public sealed class IoUringTransportOptions
             (BufferRingSize != 0 && (BufferRingSize > MaxRingEntries || !IsPowerOfTwo(BufferRingSize))))
             throw new ArgumentOutOfRangeException(nameof(BufferRingSize),
                 $"BufferRingSize must be 0 (auto) or a power of two between 1 and {MaxRingEntries}.");
-        if ((long)EffectiveBufferRingSize * ReceiveBufferSize > Array.MaxLength)
+        if ((long)EffectiveBufferRingSize * GetReceiveBufferSize(shared: true) > int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(BufferRingSize),
-                "BufferRingSize multiplied by ReceiveBufferSize must fit in a managed array.");
+                "BufferRingSize multiplied by ReceiveBufferSize must be less than 2 GB.");
         if ((long)AcceptQueueCapacity * ThreadCount > int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(AcceptQueueCapacity),
                 "AcceptQueueCapacity multiplied by ThreadCount is too large.");

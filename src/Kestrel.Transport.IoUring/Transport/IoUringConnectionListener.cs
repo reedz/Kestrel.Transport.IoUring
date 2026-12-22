@@ -35,7 +35,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     private readonly CancellationTokenSource _cts = new();
     private readonly int _maxConnections;
     private readonly ConnectionAdmission _admission;
-    private readonly int _receiveBufferSize;
+    private int _receiveBufferSize; // set by Bind
     private readonly IoUringTransportOptions _options;
     // Pipe memory for this listener's connections; disposed only once every connection is closed, never in quarantine.
     private readonly System.Buffers.MemoryPool<byte> _memoryPool;
@@ -196,7 +196,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         // A multi-ring listener passes one admission shared by all of its rings.
         _admission = admission ?? new ConnectionAdmission(options.MaxConnections);
         _maxConnections = options.MaxConnections;
-        _receiveBufferSize = options.ReceiveBufferSize;
         _options = options;
         _applicationScheduler = options.UnsafeInlineScheduling
             ? new InlineApplicationScheduler(logger)
@@ -372,7 +371,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             {
                 _bufferRing = new ProvidedBufferRing(
                     _ring.Fd, RECV_BUF_GROUP_ID,
-                    _options.EffectiveBufferRingSize, _receiveBufferSize);
+                    _options.EffectiveBufferRingSize, _options.GetReceiveBufferSize(shared: true), _options.InitialReceiveBuffers);
             }
             catch (Exception ex)
             {
@@ -384,6 +383,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         {
             _bufferRing = null;
         }
+        _receiveBufferSize = _options.GetReceiveBufferSize(shared: _bufferRing != null);
 
         SubmitAccept();
         SubmitEventFdRead();
@@ -1254,7 +1254,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         // ENOBUFS. All buffers are free right after the CQ drains, so half the ring bounds the number of
         // sockets that can complete before their buffers are recycled even if every one of them has data.
         int maxArms = _bufferRing != null
-            ? Math.Max(1, _options.EffectiveBufferRingSize / 2)
+            ? Math.Max(1, _bufferRing.Count / 2)
             : int.MaxValue;
         _recvRetryState.RetryFailedRecvs(_connectionSlots, _bufferRing, RECV_BUF_GROUP_ID, maxArms);
     }
@@ -1264,10 +1264,16 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     /// processed and recycled, then the retry pass at the end of the same CQ drain re-arms the victims.
     /// Only a long streak with no successful receive in between means buffers are not coming back
     /// (or the peer is flooding faster than we can drain), and then we back off instead of spinning.
+    /// Before that, the kernel gets more buffers, once per pass: everybody who found none in it counts as one shortage.
     /// </summary>
     private void OnBufferExhausted()
     {
-        int streakLimit = Math.Max(1024, _options.EffectiveBufferRingSize * 8);
+        if (!_buffersAddedInPass && _bufferRing!.Grow())
+            _buffersAddedInPass = true;
+        if (_buffersAddedInPass)
+            return;
+
+        int streakLimit = Math.Max(1024, _bufferRing!.Count * 8);
         if (++_enobufsStreak > streakLimit)
             ScheduleRecvRetry();
     }
@@ -1406,6 +1412,10 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     private bool _acceptControlUnsubmitted;
 
     // Test seams: a smaller per-pass completion limit, and the number of completions each pass handled.
+    private bool _buffersAddedInPass; // IO loop only
+
+    internal int ReceiveBuffersForTests => _bufferRing?.Count ?? 0;
+
     internal int? CompletionPassLimitForTests { get; set; }
 
     internal Action<int>? CompletionPassEndedForTests { get; set; }
@@ -1414,6 +1424,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     {
         const int CompletionFairnessBatch = 32;
         int processedCompletions = 0;
+        _buffersAddedInPass = false;
         // One pass handles at most a full completion queue, then returns to the loop, which submits everything staged
         // and runs the retry passes: completions that keep arriving must not hold back other connections' requests.
         int passLimit = CompletionPassLimitForTests ?? (int)_ring.CqEntries;

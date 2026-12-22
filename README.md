@@ -63,8 +63,8 @@ use `services.AddIoUringTransport(...)`.
 | Option | Default | Description |
 |---|---:|---|
 | `RingSize` | 1024 | SQ/CQ depth; power of two, maximum 32768. |
-| `BufferRingSize` | 0 (auto) | Provided receive buffers per ring; power of two, or 0 to size from the connections the ring is expected to serve (`MaxConnections`, or its even share per ring with `ThreadCount` > 1; 1024-4096). Keep it at least the number of concurrent connections per ring: with fewer buffers, receives hit `ENOBUFS` and are re-armed as buffers are recycled, which costs throughput and can time out under thousands of simultaneously active connections. |
-| `ReceiveBufferSize` | 2048 | Bytes per receive buffer. |
+| `BufferRingSize` | 0 (auto) | Receive buffers per ring; power of two. 0 starts with 256 and adds more whenever all of them are in use, up to a limit derived from `MaxConnections` (1024-4096). |
+| `ReceiveBufferSize` | 0 (auto) | Bytes per receive buffer. 0 means 16 KB for the buffers a ring's connections share, and 2 KB on kernels where every connection needs its own. |
 | `MaxConnections` | 16384 | Simultaneous connection limit for the listener, shared by all of its rings (one admission count, so an uneven spread of connections cannot make one ring refuse connections while another has room). |
 | `AcceptQueueCapacity` | 1024 | Accepted connections waiting for Kestrel. When it is full the transport pauses accepting (clients wait in the listen backlog) instead of aborting connections. |
 | `ThreadCount` | 0 (auto) | Rings, each with its own IO thread. 0 means three for every four processors, at most 16. Connections are spread evenly over them; a few connections use only a few rings. With more than one, each ring binds its own `SO_REUSEPORT` socket by default (see `EnableReusePort`); an explicit port is first checked with an exclusive bind, so a second instance fails with Kestrel's "address already in use" like a single-ring listener. |
