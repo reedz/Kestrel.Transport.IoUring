@@ -109,7 +109,7 @@ public sealed class IoUringTransportOptions
 
     /// <summary>What waits in the queues of the rings and in the common one can fill a quarter of the memory, at a megabyte each.</summary>
     internal static int GetAutomaticAcceptQueueCapacity(long availableMemory, int rings) =>
-        (int)Math.Clamp(availableMemory / 4 / (1024 * 1024) / (2 * rings), 8, DefaultAcceptQueueCapacity);
+        (int)Math.Clamp(availableMemory / 4 / (1024 * 1024) / (2 * rings), 1, DefaultAcceptQueueCapacity);
 
     /// <summary>
     /// Size in bytes of a receive buffer, which is what one receive can deliver at most. <c>0</c>, the default, means 16 KB if a ring's

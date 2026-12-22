@@ -28,7 +28,7 @@ public class ReceiveBackpressureTests
     {
         var connection = new IoUringConnection(
             connectionId: 0,
-            socketFd: 42,
+            socketFd: -1, // an abort really disconnects it
             fileIndex: -1,
             ring,
             remoteEndPoint: null,

@@ -96,7 +96,6 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
     {
         EndPoint = workers.Length == 0 ? endPoint : workers[0].EndPoint;
         _workers = workers;
-        // Before the forwarders start: the last one to end may have to stop the socket listening.
         _sharedListenSocket = sharedListenSocket;
         _ownsSharedListenSocket = ownsSharedListenSocket;
         _mergedChannel = CreateMergedChannel(mergedCapacity);
@@ -107,6 +106,19 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
 
         for (int i = 0; i < workers.Length; i++)
             _forwardTasks[i] = ForwardAcceptsAsync(workers[i]);
+        if (sharedListenSocket != null)
+            _ = StopSharedListeningWithTheLastRingAsync();
+    }
+
+    /// <summary>
+    /// If every ring's loop has failed, nobody accepts from the shared socket any more: new clients must be refused rather than queue up.
+    /// (Unbind stops it itself, once the rings have cancelled their accepts.)
+    /// </summary>
+    private async Task StopSharedListeningWithTheLastRingAsync()
+    {
+        foreach (IMultiListenerWorker worker in _workers)
+            await ((IoUringConnectionListener)worker).IoLoopStopped.ConfigureAwait(false);
+        StopSharedListening();
     }
 
     internal static IoUringTransportOptions CreateWorkerOptions(
@@ -201,7 +213,8 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
                 // Accept requests wait on a shared socket exclusively: the kernel hands each new connection to the
                 // first one queued. A multishot accept stays first and would take every connection (measured:
                 // 256/0 over two rings); a single-shot accept requeues behind its siblings once it completes.
-                if (!reusePort && threadCount > 1)
+                // (A single ring may share the application's socket with somebody else.)
+                if (!reusePort)
                     workerOptions.EnableMultishotAccept = false;
                 Ring? ring = null;
                 IoUringConnectionListener? worker = null;
@@ -323,11 +336,6 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
             if (Interlocked.Decrement(ref _activeForwarders) == 0)
             {
                 CompleteMergedWriter();
-                // Every ring stopped accepting on its own (their loops failed): nobody will accept from the shared
-                // socket any more, so new clients must be refused rather than queue up. (Unbind stops it itself,
-                // once the rings have cancelled their accepts.)
-                if (Volatile.Read(ref _acceptsClosedToApp) == 0)
-                    StopSharedListening();
             }
             ThrowCapturedFailures(failures);
         }

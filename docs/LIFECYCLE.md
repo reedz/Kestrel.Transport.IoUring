@@ -146,7 +146,7 @@ reason completes the accept channel.
 ## Receive budget
 
 Data queued behind paused flushes is charged to the connection (existing limit) and to one budget for the **process**: a
-quarter of the memory available to it, but at least 16 MiB. Beyond half of it, receives deliver one buffer at a time. A charge is made before copying and returned once, when the
+quarter of the memory available to it, but at least 16 MiB. Beyond half of it, receives that are armed deliver one buffer at a time. A charge is made before copying and returned once, when the
 data moves into the pipe or is dropped. In quarantine it is dropped too, unless the loop is stuck: then the loop still owns
 it, and it stays in memory and charged. Exceeding either limit aborts the connection.
 

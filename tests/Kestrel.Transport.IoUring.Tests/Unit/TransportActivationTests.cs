@@ -189,6 +189,60 @@ public class TransportActivationTests
     }
 
     [Fact]
+    public async Task Bind_WhenARingFailsAfterTheApplicationGaveItsSocket_Fails_BecauseThereMayBeNoOther()
+    {
+        if (!Ring.IsSupported) return;
+
+        int calls = 0;
+        Socket? socket = null;
+        var socketOptions = new SocketTransportOptions
+        {
+            CreateBoundListenSocket = endPoint =>
+            {
+                calls++;
+                return socket = SocketTransportOptions.CreateDefaultBoundListenSocket(endPoint);
+            },
+        };
+        var factory = new IoUringTransportFactory(
+            Options.Create(TestTransport.Apply(new IoUringTransportOptions())), Options.Create(socketOptions), NullLoggerFactory.Instance);
+        IoUringMultiListener.WorkerCreatedForTests = static _ => throw new InvalidOperationException("injected");
+        try
+        {
+            Func<Task> bind = async () => await factory.BindAsync(LoopbackAnyPort());
+            (await bind.Should().ThrowAsync<InvalidOperationException>()).WithMessage("injected");
+        }
+        finally
+        {
+            IoUringMultiListener.WorkerCreatedForTests = null;
+        }
+        calls.Should().Be(1);
+        socket!.SafeHandle.IsClosed.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task ApplicationsSocket_IsClosed_WhenNoRingIsLeftToServeIt()
+    {
+        if (!Ring.IsSupported) return;
+
+        var socketOptions = new SocketTransportOptions { CreateBoundListenSocket = static endPoint => SocketTransportOptions.CreateDefaultBoundListenSocket(endPoint) };
+        var factory = new IoUringTransportFactory(
+            Options.Create(TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1 })), Options.Create(socketOptions), NullLoggerFactory.Instance);
+        await using var listener = (IoUringMultiListener)await factory.BindAsync(LoopbackAnyPort());
+        var ring = (IoUringConnectionListener)listener.WorkersForTests[0];
+
+        ring.IoLoopIterationHook = static () => throw new InvalidOperationException("injected");
+        ring.WakeIoLoopForTests();
+
+        (await listener.AcceptAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10))).Should().BeNull();
+        await Conformance.TransportHarness.WaitUntilAsync(() =>
+        {
+            using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            try { client.Connect(IPAddress.Loopback, ((IPEndPoint)listener.EndPoint).Port); return false; }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionRefused) { return true; }
+        }, "new clients are refused");
+    }
+
+    [Fact]
     public async Task Bind_WhenTheApplicationsSocketCallbackFails_ReportsThat()
     {
         if (!Ring.IsSupported) return;

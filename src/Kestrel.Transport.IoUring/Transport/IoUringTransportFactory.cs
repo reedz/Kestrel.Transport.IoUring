@@ -113,6 +113,8 @@ public sealed class IoUringTransportFactory :
                 cancellationToken).ConfigureAwait(false);
         }
 
+        _logger.LogInformation("Starting io_uring transport with {ThreadCount} rings.", listenerOptions.ThreadCount);
+
         // An application's own listening socket is lent to however many rings there are. It may exist only once, so find out before asking
         // for it whether a ring works here at all.
         Socket? ownListenSocket = null;
@@ -146,14 +148,13 @@ public sealed class IoUringTransportFactory :
 
         if (listenerOptions.ThreadCount > 1 || ownListenSocket != null)
         {
-            _logger.LogInformation("Starting io_uring transport with {ThreadCount} rings.", listenerOptions.ThreadCount);
             try
             {
                 var multiListener = new IoUringMultiListener(endpoint, listenerOptions, _loggerFactory, ownListenSocket);
                 RecordIoUringBinding(multiListener);
                 return multiListener;
             }
-            catch (Exception ex) when (IsRingSetupFailure(ex))
+            catch (Exception ex) when (IsRingSetupFailure(ex) && ownListenSocket == null) // it is closed, and there may be no other
             {
                 return await FallbackOrThrowAsync(
                     endpoint,

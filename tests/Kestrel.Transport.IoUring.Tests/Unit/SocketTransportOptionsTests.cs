@@ -163,7 +163,7 @@ public class SocketTransportOptionsTests
 
     [Theory]
     [InlineData(192, 1, 24)] // a container with 256 MB
-    [InlineData(48, 4, 8)]
+    [InlineData(192, 16, 1)] // the same on a large host
     [InlineData(8 * 1024, 2, 512)]
     [InlineData(64 * 1024, 4, 1024)]
     public void AcceptQueue_IsShorterWithLittleMemory_UnlessItIsSet(int megabytes, int rings, int expected)

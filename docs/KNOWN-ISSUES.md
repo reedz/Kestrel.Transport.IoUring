@@ -11,7 +11,7 @@ probe showed it; otherwise it was established by independent source reviews.
   its ring, mappings, provided buffers and the connections' pinned memory are kept for the rest of the process
   rather than released while the kernel might still write into them. If the IO loop itself is stuck, received data that was
   waiting for an application stays in memory and counted in the process-wide receive limit. The leak is bounded per affected ring but
-  accumulates if it keeps happening; it is logged as an error and counted (`IoUringQuarantine`). Not observed outside
+  accumulates if it keeps happening. A listening socket that came from `CreateBoundListenSocket` stays open with it. It is logged as an error and counted (`IoUringQuarantine`). Not observed outside
   tests that force it.
 * **Deferred recv EOF is not observable while the input pipe is paused (parity, not a regression).** A peer FIN that
   arrives behind unread, backpressured data is delivered after that data. While the application is not reading,
@@ -58,7 +58,7 @@ probe showed it; otherwise it was established by independent source reviews.
 * **Kernels older than 6.0** use single-shot receive by design (5.10-5.19), and kernels older than 5.10 or rings that
   do not implement the transport's opcodes (checked with `IORING_REGISTER_PROBE`) use SocketTransport. CI runs the
   whole suite on the single-shot path (`TEST_IOURING_SINGLESHOT=1`), on a current kernel. The suite also passed in virtual machines
-  with Linux 5.15, 6.1, 6.6, 6.12 and 6.14, before the release and by hand. The version floor is a heuristic (it exists because the non-blocking eventfd `READ` used for wake-ups does
+  with Linux 5.10, 5.15, 6.1, 6.6, 6.12 and 6.14, before the release and by hand. The version floor is a heuristic (it exists because the non-blocking eventfd `READ` used for wake-ups does
   not wait correctly on 5.6-5.7); the probe is the real check.
 * **Retry passes run after each completion pass** (NEW-10b): receive, cancel and send retries wait for the current
   pass, which handles at most one completion queue's worth of completions before the loop submits and retries.

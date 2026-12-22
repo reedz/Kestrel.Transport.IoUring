@@ -94,12 +94,24 @@ public class AcceptAdmissionTests
             // Nobody calls AcceptAsync while they connect: the channel (capacity 1) fills immediately. Completed
             // handshakes do not mean the IO loop has dispatched the accepts yet, so wait for the pause (bounded).
             for (int i = 0; i < 6; i++)
+            {
                 clients.Add(await ConnectAsync(listener));
+                await clients[i].GetStream().WriteAsync("x"u8.ToArray());
+            }
             var deadline = DateTime.UtcNow + Limit;
             while (Diagnostics.TransportMetrics.AcceptPausesForTests <= pausesBefore &&
                    DateTime.UtcNow < deadline)
                 await Task.Delay(20);
             Diagnostics.TransportMetrics.AcceptPausesForTests.Should().BeGreaterThan(pausesBefore);
+
+            // What the others send stays in the kernel: nobody has decided to serve them yet.
+            string local = $":{((IPEndPoint)listener.EndPoint).Port:X4}";
+            await Conformance.TransportHarness.WaitUntilAsync(() => UnreadConnections() == 5, "one connection is received from");
+            await Task.Delay(100);
+            UnreadConnections().Should().Be(5);
+
+            int UnreadConnections() => File.ReadLines("/proc/net/tcp").Select(static line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                .Count(row => row[1].EndsWith(local, StringComparison.Ordinal) && row[3] == "01" && !row[4].EndsWith(":00000000", StringComparison.Ordinal));
 
             for (int i = 0; i < 6; i++)
                 await ExchangeAsync(listener, clients[i]);

@@ -493,14 +493,14 @@ public sealed class Ring : IDisposable
 
     // Live SQ flag reporting hidden NODROP overflow-list completions that still
     // exist outside the visible CQ ring snapshot.
-    private bool HasNodropOverflowBacklog =>
+    internal bool HasNodropOverflowBacklog =>
         SupportsNodropOverflowMaterialization && _sq.HasOverflowBacklog;
 
     /// <summary>
     /// The kernel holds completions back until it is asked for them: with DEFER_TASKRUN all, otherwise those the full queue had no room
     /// for. A loop that is too busy to wait has to ask as well. It would miss the end of a receive, and go on cancelling it.
     /// </summary>
-    private bool NeedsGetEvents => RequiresGetEventsToDrain || HasNodropOverflowBacklog;
+    internal bool NeedsGetEvents => RequiresGetEventsToDrain || HasNodropOverflowBacklog;
 
     internal bool UsesSqPollThread => (SetupFlags & IoUringConstants.IORING_SETUP_SQPOLL) != 0;
 

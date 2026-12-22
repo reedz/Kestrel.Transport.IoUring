@@ -719,7 +719,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                         for (int i = 0; i < spinBudget; i++)
                         {
                             // Finished requests that the kernel defers only show up after entering it.
-                            if (i % 64 == 63 && _ring.RequiresGetEventsToDrain)
+                            if (i % 64 == 63 && _ring.NeedsGetEvents)
                                 _ring.Submit();
                             if (_ring.TryPeekCompletion(out _))
                             {
@@ -741,7 +741,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                     {
                         // Sending takes place in this call, and usually leaves completions behind. Were it part of the wait below, every
                         // application thread that flushes meanwhile would take the loop for parked and wake it for nothing.
-                        if (_ring.HasUnsubmittedSqes)
+                        // Completions that found the queue full have to be fetched, even while there are always newer ones to handle.
+                        if (_ring.HasUnsubmittedSqes || _ring.HasNodropOverflowBacklog)
                             _ring.Submit();
                         if (!_ring.TryPeekCompletion(out _))
                             WaitForCompletions();
@@ -795,6 +796,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 outcome = TeardownOutcome.Quarantined;
             }
             Volatile.Write(ref _teardownOutcome, (int)outcome);
+            // No request names it any more. If this loop failed, whoever lent the socket can close it without waiting for the disposal.
+            if (outcome == TeardownOutcome.Quiesced)
+                ReleaseListenSocket(unregisterFixedFile: false);
             // Nothing will retry receives for this listener any more.
             ReportRecvRetryDepth(loopEnded: true);
             // Nor release connections through the normal close path: return their admission (shared with sibling
@@ -810,8 +814,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                     conn?.AbandonAfterFailedTeardown();
             }
             // Nothing will service lifecycle commands again: an unbind or dispose waiting for the IO loop to
-            // stop accepting or to drain connections would otherwise wait forever. The listen socket is
-            // released by DisposeAsync.
+            // stop accepting or to drain connections would otherwise wait forever.
             _acceptStopped.TrySetResult();
             _connectionsDrained.TrySetResult();
             _ioLoopStopped.TrySetResult();
@@ -1761,6 +1764,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
 
     private bool CanTakeOver =>
         !_stopping &&
+        Volatile.Read(ref _rings) != null &&
         Volatile.Read(ref _acceptPausedSignal) == 0 &&
         Volatile.Read(ref _handOverClosed) == 0 &&
         Volatile.Read(ref _handedOverCount) < _maxHandedOver;
@@ -1885,7 +1889,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             SetConnection(slot, created);
             conn = created;
             conn.StartSendLoop();
-            ArmReceive(conn);
             DeliverAccepted(conn);
         }
         catch (Exception ex)
@@ -1961,7 +1964,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     /// </summary>
     private void DeliverAccepted(IoUringConnection conn)
     {
-        if (_pendingAccepts.Count == 0 && _acceptChannel.Writer.TryWrite(conn))
+        if (_pendingAccepts.Count == 0 && TryDeliver(conn))
             return;
         if (_stopping)
         {
@@ -1981,6 +1984,18 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             TrySubmitAcceptCancel();
     }
 
+    /// <summary>
+    /// A connection receives once it is in the accept channel, whose capacity therefore bounds the memory of connections Kestrel does not
+    /// know about yet. Parked ones, which can be as many as fit into the listen backlog, wait in the kernel's buffers.
+    /// </summary>
+    private bool TryDeliver(IoUringConnection conn)
+    {
+        if (!_acceptChannel.Writer.TryWrite(conn))
+            return false;
+        ArmReceive(conn);
+        return true;
+    }
+
     /// <summary>Moves parked connections into the accept channel as it drains; resumes accepting once all are delivered.</summary>
     private void FlushPendingAccepts()
     {
@@ -1989,7 +2004,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
 
         while (_pendingAccepts.Count > 0)
         {
-            if (!_acceptChannel.Writer.TryWrite(_pendingAccepts.Peek()))
+            if (!TryDeliver(_pendingAccepts.Peek()))
             {
                 // Still full. A pause cancel that raced the accept's start (ENOENT) leaves it accepting: re-issue.
                 if (_acceptInFlight && _acceptMultishotActive && !_acceptCancelInFlight)
