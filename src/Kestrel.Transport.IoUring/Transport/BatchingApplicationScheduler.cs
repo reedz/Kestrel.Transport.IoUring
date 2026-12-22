@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Threading;
+using Microsoft.Extensions.Logging;
 
 namespace Kestrel.Transport.IoUring.Transport;
 
@@ -10,7 +11,7 @@ namespace Kestrel.Transport.IoUring.Transport;
 /// before a worker starts on an item it makes sure that another worker takes over if there are more, so an item that blocks
 /// delays nothing but itself.
 /// </summary>
-internal sealed class BatchingApplicationScheduler : PipeScheduler, IThreadPoolWorkItem
+internal sealed class BatchingApplicationScheduler(ILogger logger) : PipeScheduler, IThreadPoolWorkItem
 {
     // A worker returns to the pool after this long, so that other users of the pool get their turn.
     private const int QuantumMilliseconds = 15;
@@ -73,7 +74,14 @@ internal sealed class BatchingApplicationScheduler : PipeScheduler, IThreadPoolW
         long started = Environment.TickCount64;
         do
         {
-            item.Action(item.State);
+            try
+            {
+                item.Action(item.State);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "An application callback failed.");
+            }
             ExecutionContext.Restore(clean);
             if (SynchronizationContext.Current != null)
                 SynchronizationContext.SetSynchronizationContext(null);

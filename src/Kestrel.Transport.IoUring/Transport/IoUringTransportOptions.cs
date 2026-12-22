@@ -32,7 +32,12 @@ public sealed class IoUringTransportOptions
     // Taken from SocketTransportOptions by ResolveWith; the defaults are SocketTransportOptions' defaults.
     internal bool NoDelay { get; set; } = true;
     internal long? MaxReadBufferSize { get; set; } = 1024 * 1024;
-    internal long? MaxWriteBufferSize { get; set; } = 64 * 1024;
+    internal long? MaxWriteBufferSize { get; set; } = DefaultMaxWriteBufferSize;
+
+    // An application that waits for room is resumed by another thread here, where SocketTransport often goes on in the same one.
+    // With twice its default, half as many responses that are larger than that have to wait.
+    private const long DefaultMaxWriteBufferSize = 2 * SocketTransportMaxWriteBufferSize;
+    private const long SocketTransportMaxWriteBufferSize = 64 * 1024;
 
     private static readonly bool s_finOnError =
         AppContext.TryGetSwitch("Microsoft.AspNetCore.Server.Kestrel.FinOnError", out bool enabled) && enabled;
@@ -71,7 +76,9 @@ public sealed class IoUringTransportOptions
             resolved._listenBacklog = socketOptions.Backlog;
         resolved.NoDelay = socketOptions.NoDelay;
         resolved.MaxReadBufferSize = socketOptions.MaxReadBufferSize;
-        resolved.MaxWriteBufferSize = socketOptions.MaxWriteBufferSize;
+        resolved.MaxWriteBufferSize = socketOptions.MaxWriteBufferSize == SocketTransportMaxWriteBufferSize
+            ? DefaultMaxWriteBufferSize
+            : socketOptions.MaxWriteBufferSize;
         if (ThreadCount == 0)
             resolved.ThreadCount = GetAutomaticThreadCount(Environment.ProcessorCount, MaxConnections);
         return resolved;

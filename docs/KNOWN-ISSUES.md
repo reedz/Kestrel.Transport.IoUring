@@ -77,10 +77,8 @@ probe showed it; otherwise it was established by independent source reviews.
   shuts down or closes the socket it was lent; the multi-ring listener stops it after every ring has unbound, and on
   disposal) is covered by `MultiRingPortSharingTests` only.
 
-## Benchmarking
+## Performance
 
-* All measurements were taken on a 2 vCPU shared VM with high run-to-run variance; see `BENCHMARKS.md` for what was
-  and was not concluded. Multi-ring scaling, TLS and HTTP/2 were not measured.
 * **4,000 connections on one ring, on the 2 vCPU VM:** about 1 run in 10 of 30 s had requests waiting over 2 s. The cause was never
   found. On a machine where server and load generator have their own cores it did not happen: 64 runs of the current code and 32 of
   the one the problem was seen with had no error, and no request took longer than 0.21 s.

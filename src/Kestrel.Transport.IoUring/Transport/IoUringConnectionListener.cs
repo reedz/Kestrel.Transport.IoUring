@@ -200,7 +200,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         _options = options;
         _applicationScheduler = options.UnsafeInlineScheduling
             ? new InlineApplicationScheduler(logger)
-            : _applicationBatches = new BatchingApplicationScheduler();
+            : _applicationBatches = new BatchingApplicationScheduler(logger);
         // First, before anything that needs releasing: the factory may throw.
         _memoryPool = options.MemoryPoolFactory?.Invoke() ?? new PinnedBlockMemoryPool();
         _eventFd = -1;
@@ -239,7 +239,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             _eventFdWriteBuf[0] = 1UL;
             _eventFdWriteHandle = _eventFdWriteBuf.AsMemory().Pin();
 
-            // Pinned buffer for setsockopt value (TCP_NODELAY = 1).
             _sendRetryState = new(WakeIoLoop);
             _acceptRetryTimer = new Timer(
                 static state =>
@@ -416,7 +415,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         }
 
         // The loop owns the ring from here on; wait until it has taken it over (enabled a disabled ring).
-        if (!_loopActivated.Task.Wait(ShutdownStepTimeout))
+        if (Task.WaitAny([_loopActivated.Task], ShutdownStepTimeout) < 0)
             throw new InvalidOperationException("The io_uring loop did not start.");
         _loopActivated.Task.GetAwaiter().GetResult();
         LoopActivatedInBindForTests?.Invoke();
@@ -718,6 +717,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                         _ring.Submit();
                         for (int i = 0; i < spinBudget; i++)
                         {
+                            // Finished requests that the kernel defers only show up after entering it.
+                            if (i % 64 == 63 && _ring.RequiresGetEventsToDrain)
+                                _ring.Submit();
                             if (_ring.TryPeekCompletion(out _))
                             {
                                 ProcessCompletions();
@@ -1583,8 +1585,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 break;
             case IoUringConnection.OpType.Cancel:
                 conn.RecvCancelPending = false;
-                // Not found, yet not finished either: it was not cancellable at that moment.
-                if (cqe.Res < 0 && conn.HasRecvInFlight && !conn.WantsReceive)
+                // Not found, yet not finished either: it was not cancellable at that moment. (Other errors are permanent.)
+                if (cqe.Res is -IoUringConstants.ENOENT or -IoUringConstants.EALREADY && conn.HasRecvInFlight && !conn.WantsReceive)
                     CancelReceive(conn);
                 ArmReceive(conn);
                 TryFinalize(conn);

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Kestrel.Transport.IoUring.Native;
@@ -120,9 +121,7 @@ public sealed class IoUringTransportFactory :
                 RecordIoUringBinding(multiListener);
                 return multiListener;
             }
-            // AddressInUseException derives from InvalidOperationException but is not a ring setup problem:
-            // falling back to SocketTransport would only fail again with a misleading reason.
-            catch (InvalidOperationException ex) when (ex is not AddressInUseException)
+            catch (Exception ex) when (IsRingSetupFailure(ex))
             {
                 return await FallbackOrThrowAsync(
                     endpoint,
@@ -132,6 +131,8 @@ public sealed class IoUringTransportFactory :
             }
         }
 
+        // Before the ring, which has to be disposed if anything after it throws.
+        var logger = _loggerFactory.CreateLogger<IoUringConnectionListener>();
         Ring ring;
         try
         {
@@ -145,25 +146,36 @@ public sealed class IoUringTransportFactory :
                 ex,
                 cancellationToken).ConfigureAwait(false);
         }
-        var logger = _loggerFactory.CreateLogger<IoUringConnectionListener>();
         IoUringConnectionListener? listener = null;
         try
         {
             listener = new IoUringConnectionListener(endpoint, ring, listenerOptions, logger);
             listener.Bind(listenerOptions.ListenBacklog);
         }
-        catch
+        catch (Exception ex)
         {
             if (listener == null)
                 ring.Dispose();
             else
                 await listener.DisposeAsync().ConfigureAwait(false);
-            throw;
+            if (!IsRingSetupFailure(ex))
+                throw;
+            return await FallbackOrThrowAsync(
+                endpoint,
+                $"io_uring ring setup failed: {ex.Message}",
+                ex,
+                cancellationToken).ConfigureAwait(false);
         }
 
         RecordIoUringBinding(listener);
         return listener;
     }
+
+    // AddressInUseException derives from InvalidOperationException but is not a ring setup problem: SocketTransport would only fail
+    // again, with a misleading reason. Several rings need more descriptors than SocketTransport does.
+    private static bool IsRingSetupFailure(Exception ex) =>
+        ex is InvalidOperationException and not AddressInUseException or
+            SocketException { SocketErrorCode: SocketError.TooManyOpenSockets };
 
     private bool IsIoUringRequired =>
         _options.RequireIoUring ||

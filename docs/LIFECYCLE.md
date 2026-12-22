@@ -67,8 +67,8 @@ One send loop per connection reads the output pipe and has at most one send in f
 2. a send failed: shutdown with that error (`ConnectionResetException` for `ECONNRESET`/`EPIPE`);
 3. the connection was shut down by something else.
 
-**S1.** The owner applies the shutdown; from then on no send is staged. It is checked before the first submission, before the
-rest of a short send and after an SQ-full wait. A send already staged stays accounted for until its completion.
+**S1.** Once a shutdown is recorded, no send is staged, even before the owner has applied it. It is checked before the first
+submission, before the rest of a short send and after an SQ-full wait. A send already staged stays accounted for until its completion.
 
 **S2.** Every step of the loop runs on the owner, including after an SQ-full wait.
 
@@ -101,7 +101,8 @@ With the `Microsoft.AspNetCore.Server.Kestrel.FinOnError` switch every row uses 
   memory** (**W1**).
 * Applying a shutdown also ends whatever the send loop waits for: its pending read, or an SQ-full wait. A send in the kernel ends
   with the wire action.
-* `Abort` returns before the wire action has happened; sockets close before returning.
+* `Abort` returns before the wire action has happened; sockets close before returning. What the owner is sending or delivering at
+  that very moment may still go out.
 
 `Abort(null)` is not application disposal: it drops output the kernel has not accepted yet, like sockets. HTTP/1 calls it when
 `ConnectionClosed` fires (for example because the client half-closed), or passes a reason if `FinOnError` is set.
@@ -140,7 +141,8 @@ reason completes the accept channel.
 
 Data queued behind paused flushes is charged to the connection (existing limit) and to one budget for the **process**: a
 quarter of the memory available to it, between 16 and 256 MiB. A charge is made before copying and returned once, when the
-data moves into the pipe or is dropped; quarantined connections drop theirs too. Exceeding either limit aborts the connection.
+data moves into the pipe or is dropped. The queue of a ring whose loop is stuck stays in memory, and stays charged. Exceeding either
+limit aborts the connection.
 
 ## Listener disposal and quarantine
 
@@ -148,7 +150,8 @@ data moves into the pipe or is dropped; quarantined connections drop theirs too.
    finish sending for up to 5 seconds, then they are aborted as well.
 2. The owner cancels and drains until no request is outstanding, then closes the remaining sockets.
 3. Idle ring: release ring, buffers, pool. Connections that never finalized get their *transport* ends completed.
-4. Not idle in time (**quarantine**): nothing the kernel may use is released. Waiting applications are woken, once, best effort;
+4. Not idle in time (**quarantine**): nothing the kernel may use is released; with SQPOLL that includes descriptors, because the poll
+   thread looks them up only when it takes a request. Waiting applications are woken, once, best effort;
    later IO on such a connection need not finish. Everything that can run application code runs on the ThreadPool, after the
    finalization task is completed, because that code may wait for `DisposeAsync`:
 

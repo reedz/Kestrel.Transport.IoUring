@@ -79,6 +79,7 @@ internal static class IoUringConstants
 
     // errno constants.
     public const int ENOSYS = 38;
+    public const int ENOENT = 2;
     public const int EINTR = 4;
     public const int EPERM = 1;
     public const int EAGAIN = 11;
@@ -89,6 +90,7 @@ internal static class IoUringConstants
     public const int ENFILE = 23;
     public const int EMFILE = 24;
     public const int ECONNABORTED = 103;
+    public const int EALREADY = 114;
     public const int ECANCELED = 125;
     public const int EFD_NONBLOCK = 0x800;
     public const int EPIPE = 32;

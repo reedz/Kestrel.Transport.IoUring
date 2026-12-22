@@ -129,7 +129,7 @@ public class FaultInjectionTests
         await using var t = await StartAsync(kind, customPool: pool);
         var (client, server) = await t.ConnectPairAsync();
 
-        pool.UnpinFailures = 1;
+        pool.UnpinFailures = 3; // of a gather of four
         for (int round = 0; round < 3; round++)
         {
             for (int i = 0; i < 4; i++)

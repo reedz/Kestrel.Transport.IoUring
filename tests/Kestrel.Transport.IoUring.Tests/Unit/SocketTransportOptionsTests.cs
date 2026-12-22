@@ -60,7 +60,7 @@ public class SocketTransportOptionsTests
         {
             ServerSideNoDelay(connection).Should().BeTrue();
             connection.InputPauseThreshold.Should().Be(1024 * 1024);
-            connection.OutputPauseThreshold.Should().Be(2 * 64 * 1024, "64 KB may wait behind a send of 64 KB, which stays in the pipe until it completes");
+            connection.OutputPauseThreshold.Should().Be(128 * 1024, "SocketTransport's default is replaced by our own");
         }
         finally
         {
@@ -76,13 +76,13 @@ public class SocketTransportOptionsTests
         if (!Ring.IsSupported) return;
 
         var (connection, listener, client) = await AcceptOneAsync(
-            new SocketTransportOptions { NoDelay = false, MaxReadBufferSize = 4096, MaxWriteBufferSize = null },
+            new SocketTransportOptions { NoDelay = false, MaxReadBufferSize = 4096, MaxWriteBufferSize = 8192 },
             threadCount);
         try
         {
             ServerSideNoDelay(connection).Should().BeFalse("SocketTransportOptions.NoDelay = false");
             connection.InputPauseThreshold.Should().Be(4096);
-            connection.OutputPauseThreshold.Should().Be(0, "a null MaxWriteBufferSize means no limit");
+            connection.OutputPauseThreshold.Should().Be(8192);
         }
         finally
         {

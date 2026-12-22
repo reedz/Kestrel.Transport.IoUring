@@ -12,6 +12,7 @@ internal sealed class InlineApplicationScheduler(ILogger logger) : PipeScheduler
     public override void Schedule(Action<object?> action, object? state)
     {
         ExecutionContext? context = ExecutionContext.Capture();
+        SynchronizationContext? synchronizationContext = SynchronizationContext.Current;
         try
         {
             action(state);
@@ -22,9 +23,10 @@ internal sealed class InlineApplicationScheduler(ILogger logger) : PipeScheduler
         }
 
         // The next callback may belong to another connection. (Capture returns null while flow is suppressed.)
-        if (context != null && !ReferenceEquals(ExecutionContext.Capture(), context))
+        // Restoring runs handlers for AsyncLocal changes, which can change the context again.
+        for (int i = 0; i < 3 && context != null && !ReferenceEquals(ExecutionContext.Capture(), context); i++)
             ExecutionContext.Restore(context);
-        if (SynchronizationContext.Current != null)
-            SynchronizationContext.SetSynchronizationContext(null);
+        if (SynchronizationContext.Current != synchronizationContext)
+            SynchronizationContext.SetSynchronizationContext(synchronizationContext);
     }
 }

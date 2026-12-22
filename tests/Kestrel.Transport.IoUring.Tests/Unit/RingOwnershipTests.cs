@@ -91,6 +91,7 @@ public class RingOwnershipTests
         ring.UnregisterFailureInjector = () => Volatile.Read(ref failing) != 0;
         try
         {
+            if (!ring.HasRegisteredFiles) return; // RLIMIT_NOFILE is too low for the table, as in some containers
             using var client = new TcpClient();
             await client.ConnectAsync((IPEndPoint)listener.EndPoint);
             var connection = await listener.AcceptAsync();

@@ -108,7 +108,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     /// <summary>Input pipe pause threshold (SocketTransportOptions.MaxReadBufferSize; 0 = unlimited).</summary>
     internal long InputPauseThreshold { get; }
 
-    /// <summary>Output pipe pause threshold (twice SocketTransportOptions.MaxWriteBufferSize; 0 = unlimited).</summary>
+    /// <summary>Output pipe pause threshold (SocketTransportOptions.MaxWriteBufferSize; 0 = unlimited).</summary>
     internal long OutputPauseThreshold { get; }
 
     private static long s_connectionOrdinal;
@@ -164,9 +164,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         // Like SocketTransport: MaxReadBufferSize / MaxWriteBufferSize pause the writer, resume at half,
         // and null (or 0) means no limit.
         InputPauseThreshold = maxReadBufferSize ?? 0;
-        // There, what is being sent has left the pipe already, because send(2) copies it. Here it stays until its completion, so
-        // as many bytes waiting behind it take twice the room.
-        OutputPauseThreshold = Math.Min(maxWriteBufferSize ?? 0, long.MaxValue / 2) * 2;
+        OutputPauseThreshold = maxWriteBufferSize ?? 0;
         _inputPipe = new Pipe(new PipeOptions(
             pool: memoryPool,
             writerScheduler: transportScheduler,
@@ -864,14 +862,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     internal void CompleteSend(int result)
     {
         HasSendInFlight = false;
-        try
-        {
-            DisposeSendPin();
-        }
-        catch (Exception ex)
-        {
-            LogCleanupFailure(ex);
-        }
+        DisposeSendPin();
 
         if (_waitingForSend)
         {
@@ -960,7 +951,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         finally
         {
             // Nothing is in flight here: pins are only left if preparing or staging a send failed.
-            try { DisposeSendPin(); } catch (Exception ex) { LogCleanupFailure(ex); }
+            DisposeSendPin();
             SendLoopCompleted = true;
             RecordShutdown(sendError);
             ApplyShutdown();
@@ -1082,13 +1073,18 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         if (handle.Pointer != null)
         {
             SendDiagnostics.OnPinDispose(_sendPinStartTs, _sendPinByteLen);
-            handle.Dispose();
+            Release(handle);
         }
         while (_gatherPins is { Count: > 0 })
         {
             handle = _gatherPins[^1];
             _gatherPins.RemoveAt(_gatherPins.Count - 1);
-            handle.Dispose();
+            Release(handle);
+        }
+
+        void Release(MemoryHandle pin)
+        {
+            try { pin.Dispose(); } catch (Exception ex) { LogCleanupFailure(ex); }
         }
     }
 

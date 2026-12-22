@@ -1,5 +1,6 @@
 using FluentAssertions;
 using Kestrel.Transport.IoUring.Transport;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace Kestrel.Transport.IoUring.Tests.Unit;
@@ -11,7 +12,7 @@ public class BatchingApplicationSchedulerTests
     [Fact]
     public async Task ItemThatBlocks_DoesNotHoldBackTheRestOfItsBatch()
     {
-        var scheduler = new BatchingApplicationScheduler();
+        var scheduler = new BatchingApplicationScheduler(NullLogger.Instance);
         using var release = new ManualResetEventSlim();
         var others = new CountdownEvent(50);
         await OnLoopThread(scheduler, () =>
@@ -27,9 +28,23 @@ public class BatchingApplicationSchedulerTests
     }
 
     [Fact]
+    public void ItemThatThrows_EndsNeitherTheProcessNorItsBatch()
+    {
+        var scheduler = new BatchingApplicationScheduler(NullLogger.Instance);
+        using var others = new CountdownEvent(50);
+        for (int i = 0; i < 50; i++)
+        {
+            scheduler.Schedule(_ => throw new InvalidOperationException("callback"), null);
+            scheduler.Schedule(_ => others.Signal(), null);
+        }
+
+        others.Wait(Limit).Should().BeTrue();
+    }
+
+    [Fact]
     public async Task LoopThread_HandsOverAtFlush_OthersAtOnce()
     {
-        var scheduler = new BatchingApplicationScheduler();
+        var scheduler = new BatchingApplicationScheduler(NullLogger.Instance);
         using var fromLoop = new ManualResetEventSlim();
         await OnLoopThread(scheduler, () =>
         {
@@ -47,23 +62,28 @@ public class BatchingApplicationSchedulerTests
     [Fact]
     public void WakeUpPolicy_IsChangedOnlyForNormalThreads()
     {
-        bool first = false, second = true;
+        bool first = false, second = true, child = false;
         var thread = new Thread(() =>
         {
             first = Native.Libc.TryStopPreemptingOnWakeUp();
             second = Native.Libc.TryStopPreemptingOnWakeUp();
+            var created = new Thread(() => child = Native.Libc.TryStopPreemptingOnWakeUp());
+            created.Start();
+            created.Join();
         });
         thread.Start();
         thread.Join();
 
         first.Should().BeTrue();
         second.Should().BeFalse("a thread whose policy is not the default keeps it");
+        if (!System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier.Contains("musl"))
+            child.Should().BeTrue("a thread it creates, such as a pool worker, starts with the default policy");
     }
 
     [Fact]
     public async Task ItemsLeftWhenTheLoopEnds_StillRun()
     {
-        var scheduler = new BatchingApplicationScheduler();
+        var scheduler = new BatchingApplicationScheduler(NullLogger.Instance);
         using var ran = new ManualResetEventSlim();
         await OnLoopThread(scheduler, () =>
         {
@@ -76,7 +96,7 @@ public class BatchingApplicationSchedulerTests
     [Fact]
     public async Task ItemsHeldBackByAStuckLoop_AreHandedOverByAnotherThread()
     {
-        var scheduler = new BatchingApplicationScheduler();
+        var scheduler = new BatchingApplicationScheduler(NullLogger.Instance);
         using var scheduled = new ManualResetEventSlim();
         using var ran = new ManualResetEventSlim();
         Task loop = OnLoopThread(scheduler, () =>
@@ -96,7 +116,7 @@ public class BatchingApplicationSchedulerTests
     [Fact]
     public void ContextChangedByAnAsyncLocalHandler_DoesNotReachTheNextItem()
     {
-        var scheduler = new BatchingApplicationScheduler();
+        var scheduler = new BatchingApplicationScheduler(NullLogger.Instance);
         var second = new AsyncLocal<int>();
         var first = new AsyncLocal<int>(change =>
         {
@@ -125,7 +145,7 @@ public class BatchingApplicationSchedulerTests
     [Fact]
     public void ContextOfOneItem_DoesNotReachTheNext()
     {
-        var scheduler = new BatchingApplicationScheduler();
+        var scheduler = new BatchingApplicationScheduler(NullLogger.Instance);
         var local = new AsyncLocal<int>();
         var leaked = new List<string>();
         using var done = new CountdownEvent(200);
@@ -153,7 +173,7 @@ public class BatchingApplicationSchedulerTests
     [Fact]
     public void ManyProducers_NoItemIsLostOrRunTwice()
     {
-        var scheduler = new BatchingApplicationScheduler();
+        var scheduler = new BatchingApplicationScheduler(NullLogger.Instance);
         const int Producers = 4, Items = 50_000;
         var runs = new int[Producers * Items];
         using var done = new CountdownEvent(runs.Length);

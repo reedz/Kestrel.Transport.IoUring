@@ -19,6 +19,8 @@ public class ApplicationCallbackTests
         var scheduler = new InlineApplicationScheduler(NullLogger.Instance);
         var local = new AsyncLocal<int>();
         SynchronizationContext? before = SynchronizationContext.Current;
+        var callers = new SynchronizationContext();
+        SynchronizationContext.SetSynchronizationContext(callers);
         try
         {
             scheduler.Schedule(
@@ -30,7 +32,7 @@ public class ApplicationCallbackTests
                 null);
 
             local.Value.Should().Be(0);
-            SynchronizationContext.Current.Should().BeNull();
+            SynchronizationContext.Current.Should().BeSameAs(callers, "a pipe also runs callbacks on the application's own threads");
         }
         finally
         {

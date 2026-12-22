@@ -81,7 +81,12 @@ internal static partial class Libc
         };
     }
 
-    // Not sched_setscheduler, which musl does not implement.
+    [LibraryImport("libc")]
+    private static partial int sched_getscheduler(int pid);
+
+    [LibraryImport("libc")]
+    private static unsafe partial int sched_setscheduler(int pid, int policy, int* priority);
+
     [LibraryImport("libc")]
     private static partial nint pthread_self();
 
@@ -94,11 +99,18 @@ internal static partial class Libc
     /// <summary>
     /// From now on the calling thread does not interrupt the thread that wakes it; it waits for that one to pause or to use up its
     /// time slice. With an idle processor nothing changes. Leaves threads alone that have a special scheduling policy.
+    /// With glibc, threads this one creates, such as workers of the ThreadPool, do not inherit it; with musl they do.
     /// </summary>
     internal static unsafe bool TryStopPreemptingOnWakeUp()
     {
         const int SCHED_OTHER = 0, SCHED_BATCH = 3;
-        int policy, priority; // struct sched_param is one int
+        int priority = 0; // struct sched_param is one int
+        int policy = sched_getscheduler(0);
+        if (policy >= 0)
+            return policy == SCHED_OTHER && sched_setscheduler(0, SCHED_BATCH, &priority) == 0;
+
+        // musl implements only the pthread functions. With glibc the others are better: the runtime sets the policy of a new thread to
+        // the one glibc remembers for its creator, and glibc remembers only what the pthread functions set.
         nint self = pthread_self();
         if (pthread_getschedparam(self, &policy, &priority) != 0 || policy != SCHED_OTHER)
             return false;

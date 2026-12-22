@@ -107,6 +107,29 @@ public class TransportActivationTests
     }
 
     [Fact]
+    public async Task Bind_WhenTheRingCannotBeEnabled_FallsBack()
+    {
+        if (!Ring.IsSupported) return;
+
+        var factory = CreateFactory(
+            new IoUringTransportOptions { ThreadCount = 1, EnableSingleIssuer = true },
+            isSupported: () => true,
+            createRing: (entries, flags) =>
+            {
+                var ring = new Ring(entries, flags);
+                // Enabling works once, so the loop's own attempt fails.
+                IoUringNative.IoUringRegister(ring.Fd, IoUringConstants.IORING_REGISTER_ENABLE_RINGS, 0, 0);
+                return ring;
+            });
+
+        await using var listener = await factory.BindAsync(LoopbackAnyPort());
+
+        var binding = factory.Bindings.Should().ContainSingle().Subject;
+        binding.Mode.Should().Be(IoUringBindingMode.SocketFallback);
+        binding.FallbackReason.Should().Contain("ENABLE_RINGS");
+    }
+
+    [Fact]
     public async Task Bind_UnixDomainSocket_FallsBackEvenWhenRequired()
     {
         string path = Path.Combine(Path.GetTempPath(), $"iouring-activation-{Guid.NewGuid():N}.sock");
