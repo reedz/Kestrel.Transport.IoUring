@@ -406,7 +406,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         _ioLoopStarted = true;
         try
         {
-            ioThread.Start();
+            // Without the binding code's execution context, which application code run inline would see.
+            ioThread.UnsafeStart();
         }
         catch
         {
@@ -698,8 +699,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                     ProcessLifecycleCommands();
                     FlushPendingAccepts();
                     // Drain pipe scheduler work items (send loop continuations).
-                    _pipeScheduler?.DrainWorkItems();
                     DrainShutdownRequests();
+                    _pipeScheduler?.DrainWorkItems();
                     DrainRecvResubmitQueue();
                     RetryControlOperations();
 
@@ -922,8 +923,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     private bool DrainLoopQueues()
     {
         bool any = _pipeScheduler is { HasWork: true } || !_shutdownRequestQueue.IsEmpty || !_recvResubmitQueue.IsEmpty;
-        _pipeScheduler?.DrainWorkItems();
         DrainShutdownRequests();
+        _pipeScheduler?.DrainWorkItems();
         DrainRecvResubmitQueue();
         return any;
     }
@@ -1223,8 +1224,11 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
 
     private void CancelReceive(IoUringConnection conn)
     {
-        if (!conn.RecvCancelPending && !conn.SubmitRecvCancel())
-            _recvRetryState.AddRecvCancelRetry(conn.NumericConnectionId, new(conn.Generation, conn.RecvEpoch));
+        if (conn.RecvCancelPending || conn.SubmitRecvCancel())
+            return;
+
+        _recvRetryState.AddRecvCancelRetry(conn.NumericConnectionId, new(conn.Generation, conn.RecvEpoch));
+        _recvRetryState.MarkBlockedOnSq();
     }
 
     /// <summary>Arms a receive if the connection may have one; retried later if the submission queue is full.</summary>
@@ -1241,6 +1245,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         else
             Diagnostics.RecvDiagnostics.OnSingleshotRearmSqFull();
         _recvRetryState.AddRecvRetry(conn.NumericConnectionId);
+        _recvRetryState.MarkBlockedOnSq();
         ReportRecvRetryDepth();
     }
 
@@ -1452,8 +1457,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
 
             if (++processedCompletions % CompletionFairnessBatch == 0)
             {
-                _pipeScheduler?.DrainWorkItems();
                 DrainShutdownRequests();
+                _pipeScheduler?.DrainWorkItems();
                 DrainRecvResubmitQueue();
                 // A CQ that is never empty must not starve an unbind or dispose waiting for the loop, nor parked
                 // accepts waiting for room in the accept channel.
@@ -1514,8 +1519,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             _eventFdReadState.OnEventFdReadCompletion();
             if (cqe.Res < 0 && !_cts.IsCancellationRequested)
                 _logger.LogWarning("eventfd read failed with errno {Errno}; rearming.", -cqe.Res);
-            _pipeScheduler?.DrainWorkItems();
             DrainShutdownRequests();
+            _pipeScheduler?.DrainWorkItems();
             DrainRecvResubmitQueue();
             // AcceptAsync wakes the loop through the eventfd when it makes room for parked accepts.
             FlushPendingAccepts();
@@ -1726,6 +1731,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 return;
             }
 
+            // Nobody is there any more if the client reset the connection while it waited to be accepted.
+            IPEndPoint remoteEndPoint = Libc.GetPeerEndPoint(socketFd) ?? throw IoUringConnection.ToException(IoUringConstants.ENOTCONN);
             if (_ring.HasRegisteredFiles)
                 fileIndex = _ring.RegisterFd(socketFd);
             var created = new IoUringConnection(
@@ -1733,7 +1740,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 socketFd,
                 fileIndex,
                 _ring,
-                Libc.GetPeerEndPoint(socketFd),
+                remoteEndPoint,
                 Libc.GetLocalEndPoint(socketFd) ?? EndPoint,
                 _receiveBufferSize,
                 _pipeScheduler!,

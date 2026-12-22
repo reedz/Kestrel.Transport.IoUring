@@ -260,6 +260,47 @@ public class ListenerTeardownTests
     }
 
     [Fact]
+    public async Task ClientThatResetBeforeItWasAccepted_IsNotDelivered()
+    {
+        if (!Ring.IsSupported) return;
+
+        using var hold = new ManualResetEventSlim(true);
+        using var held = new ManualResetEventSlim(false);
+        var (listener, _) = CreateListener(() =>
+        {
+            if (!hold.IsSet)
+            {
+                held.Set();
+                hold.Wait();
+            }
+        });
+        try
+        {
+            hold.Reset();
+            listener.WakeIoLoopForTests();
+            held.Wait(Limit).Should().BeTrue();
+            using var gone = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            await gone.ConnectAsync(listener.EndPoint);
+            Conformance.TransportHarness.Reset(gone);
+            using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            await client.ConnectAsync(listener.EndPoint);
+            hold.Set();
+
+            var connection = (await listener.AcceptAsync().AsTask().WaitAsync(Limit))!;
+
+            connection.RemoteEndPoint.Should().Be(client.LocalEndPoint);
+            listener.ActiveConnectionCountForTests.Should().Be(1);
+            client.Dispose();
+            await connection.DisposeAsync().AsTask().WaitAsync(Limit);
+        }
+        finally
+        {
+            hold.Set();
+            await listener.DisposeAsync().AsTask().WaitAsync(Limit);
+        }
+    }
+
+    [Fact]
     public async Task Dispose_CancelsRequestsTheListenerDoesNotTrack()
     {
         if (!Ring.IsSupported) return;

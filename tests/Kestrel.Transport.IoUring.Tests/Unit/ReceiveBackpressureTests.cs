@@ -17,11 +17,13 @@ public class ReceiveBackpressureTests
     private const int ReceiveBufferSize = 2048;
     private const int PauseThreshold = 1024 * 1024 + 1;
 
-    private static IoUringConnection CreateConnection(
+    internal static IoUringConnection CreateConnection(
         Ring ring,
         Action<long, long>? requestRecvResubmit = null,
         IoUringPipeScheduler? scheduler = null,
-        ReceiveBudget? budget = null)
+        ReceiveBudget? budget = null,
+        PipeScheduler? applicationScheduler = null,
+        System.Buffers.MemoryPool<byte>? memoryPool = null)
     {
         var connection = new IoUringConnection(
             connectionId: 0,
@@ -32,9 +34,10 @@ public class ReceiveBackpressureTests
             localEndPoint: null,
             receiveBufferSize: ReceiveBufferSize,
             transportScheduler: scheduler ?? new IoUringPipeScheduler(static () => { }),
-            applicationScheduler: PipeScheduler.ThreadPool,
+            applicationScheduler: applicationScheduler ?? PipeScheduler.ThreadPool,
             logger: NullLogger.Instance,
             useBufferRing: true,
+            memoryPool: memoryPool,
             receiveBudget: budget)
         {
             Generation = 1,

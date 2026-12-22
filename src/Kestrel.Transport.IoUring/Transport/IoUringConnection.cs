@@ -95,7 +95,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     public override IFeatureCollection Features { get; }
     public override IDictionary<object, object?> Items
     {
-        get => _items ??= new Dictionary<object, object?>();
+        get => _items ??= new ConnectionItems();
         set => _items = value;
     }
     private IDictionary<object, object?>? _items;
@@ -216,6 +216,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
 
     /// <summary>The owner has applied the shutdown: no more sends, and the wire action has happened.</summary>
     internal bool ShutdownApplied { get; private set; }
+
+    /// <summary>Nothing may be sent or delivered any more, even if the owner has yet to end the TCP connection. Any thread.</summary>
+    private bool IsShutDown => Volatile.Read(ref _shutdown) != null;
 
     /// <summary>The recorded shutdown resets the peer rather than finishing the stream.</summary>
     internal bool ShutdownResets => Volatile.Read(ref _shutdown)?.Reset == true;
@@ -461,7 +464,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     private RecvOutcome WriteAndFlush(ReadOnlySpan<byte> data)
     {
         // The application may have aborted in response to the data before this.
-        if (Volatile.Read(ref _shutdown) != null)
+        if (IsShutDown)
             return RecvOutcome.Shutdown;
 
         ValueTask<FlushResult> flush;
@@ -515,7 +518,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
             return RecvOutcome.Ended;
 
         RecvRearmPending = false;
-        if (_receiveStopping || _inputReaderCompleted || Volatile.Read(ref _shutdown) != null)
+        if (_receiveStopping || _inputReaderCompleted || IsShutDown)
         {
             CompleteInput(_receiveError);
             return RecvOutcome.Ended;
@@ -540,7 +543,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     /// <summary>The peer's FIN. Published now, or after the data that arrived before it.</summary>
     internal void OnReceiveEof()
     {
-        if (RecvRearmPending && !_receiveStopping && Volatile.Read(ref _shutdown) == null)
+        if (RecvRearmPending && !_receiveStopping && !IsShutDown)
             ReceiveEofPending = true;
         else
             EndReceive(null);
@@ -905,7 +908,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
             while (true)
             {
                 ReadResult result = await reader.ReadAsync().ConfigureAwait(false);
-                if (ShutdownApplied || result.IsCanceled)
+                if (IsShutDown || result.IsCanceled)
                     break;
 
                 ReadOnlySequence<byte> buffer = result.Buffer;
@@ -916,10 +919,10 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
                     while (!(gather ? TrySubmitPreparedSendMsg() : TrySubmitPreparedSend(length)))
                     {
                         await WaitForSqSpace().ConfigureAwait(false);
-                        if (ShutdownApplied)
+                        if (IsShutDown)
                             break;
                     }
-                    if (ShutdownApplied && !HasSendInFlight)
+                    if (IsShutDown && !HasSendInFlight)
                         break;
 
                     int count = await WaitForSendCompletion().ConfigureAwait(false);
@@ -936,11 +939,11 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
                     }
 
                     // A short send's remainder must not follow a shutdown.
-                    if (ShutdownApplied)
+                    if (IsShutDown)
                         break;
                 }
 
-                if (sendError != null || ShutdownApplied)
+                if (sendError != null || IsShutDown)
                     break;
                 reader.AdvanceTo(buffer.End);
                 if (result.IsCompleted)

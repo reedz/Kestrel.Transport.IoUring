@@ -125,6 +125,7 @@ public class ConnectionShutdownMatrixTests
         features.Get<IMemoryPoolFeature>()!.MemoryPool.Should().NotBeNull();
         if (t.Pool != null)
             features.Get<IMemoryPoolFeature>()!.MemoryPool.Should().BeSameAs(t.Pool, "TLS and HTTP/2 take their memory from it");
+        server.Items["missing"].Should().BeNull("as in Kestrel's connections, an unknown key is not an error");
         Socket socket = features.Get<IConnectionSocketFeature>()!.Socket;
         socket.RemoteEndPoint.Should().Be(server.RemoteEndPoint);
         features.Get<IConnectionSocketFeature>()!.Socket.Should().BeSameAs(socket);

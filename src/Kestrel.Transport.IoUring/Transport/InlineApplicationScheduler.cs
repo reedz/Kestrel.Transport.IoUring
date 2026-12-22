@@ -11,6 +11,7 @@ internal sealed class InlineApplicationScheduler(ILogger logger) : PipeScheduler
 {
     public override void Schedule(Action<object?> action, object? state)
     {
+        ExecutionContext? context = ExecutionContext.Capture();
         try
         {
             action(state);
@@ -19,5 +20,11 @@ internal sealed class InlineApplicationScheduler(ILogger logger) : PipeScheduler
         {
             logger.LogError(ex, "An application callback failed on the io_uring thread.");
         }
+
+        // The next callback may belong to another connection. (Capture returns null while flow is suppressed.)
+        if (context != null && !ReferenceEquals(ExecutionContext.Capture(), context))
+            ExecutionContext.Restore(context);
+        if (SynchronizationContext.Current != null)
+            SynchronizationContext.SetSynchronizationContext(null);
     }
 }

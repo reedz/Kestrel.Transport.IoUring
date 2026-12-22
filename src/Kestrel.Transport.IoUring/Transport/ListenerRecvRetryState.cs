@@ -78,8 +78,8 @@ internal sealed class ListenerRecvRetryState
     private readonly HashSet<long> _recvCancelRetrySet = [];
     private readonly Dictionary<long, RecvCancelRetryOrigin> _recvCancelRetryOrigins = [];
     private readonly List<long> _recvRetryScratch = [];
-    // True only when the most recent due retry pass actually tried to queue
-    // recv/cancel work and lost to SQ-full.
+    // True when recv/cancel work was last refused because the submission queue was full: the loop must submit and try
+    // again before it waits.
     private bool _blockedOnSq;
     // True when the most recent pass stopped at its arm budget with receive retries still queued.
     private bool _budgetLimited;
@@ -121,6 +121,8 @@ internal sealed class ListenerRecvRetryState
         if (!HasPendingRetryPassWork)
             _blockedOnSq = false;
     }
+
+    internal void MarkBlockedOnSq() => _blockedOnSq = true;
 
     internal void ClearBlockedOnSq() => _blockedOnSq = false;
 
