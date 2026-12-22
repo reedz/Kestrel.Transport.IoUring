@@ -35,6 +35,8 @@ public static class Soak
                     "iouring.connections", "iouring.receive.waiting", "iouring.receive.retries", "iouring.receive.aborts",
                     "iouring.connections.rejected", "iouring.rings.quarantined",
                 ];
+                if (Transport.Count > 0 && watched.FirstOrDefault(name => !Transport.ContainsKey(name)) is { } missing)
+                    return $"{missing} is not reported";
                 string[] residue = [.. watched.Where(name => Transport.GetValueOrDefault(name) > (name == "iouring.connections" ? 1 : 0))
                     .Select(name => $"{name}={Transport[name]}")];
                 return residue.Length == 0 ? null : string.Join(", ", residue);
@@ -45,7 +47,7 @@ public static class Soak
     private static readonly TimeSpan s_patience = TimeSpan.FromSeconds(60);
     private static readonly ConcurrentQueue<string> s_failures = new();
     private static readonly long[] s_checkedByKind = new long[Kinds];
-    private const int Kinds = 6;
+    private const int Kinds = 6; // whose exchanges are checked; the others misbehave
     private static long s_checked;
     private static volatile bool s_stopping;
 
@@ -66,10 +68,10 @@ public static class Soak
         string host = Get("--host", "127.0.0.1");
         string? cpus = Get("--server-cpus", "") is { Length: > 0 } list ? list : null;
 
-        if (roundSeconds < 4 || clients < 8 || duration <= TimeSpan.Zero)
-            throw new ArgumentException("At least 8 clients, one of each kind, and rounds of 4 seconds.");
+        if (roundSeconds < 4 || clients < 8 || duration <= TimeSpan.Zero || restartEvery is 1 or 2)
+            throw new ArgumentException("At least 8 clients, one of each kind, rounds of 4 seconds, and two rounds between restarts.");
 
-        Server server = await StartServerAsync(arm, port, cpus);
+        Server? server = await StartServerAsync(arm, port, cpus);
         long started = Stopwatch.GetTimestamp();
         Stats? baseline = null;
         int round = 0, roundsSinceStart = 0;
@@ -92,7 +94,9 @@ public static class Soak
                     using (Process kill = Process.Start("kill", ["-TERM", $"{server.Process.Id}"]))
                         await kill.WaitForExitAsync();
                     await stop.CancelAsync();
-                    await server.EndAsync(s_patience, "the server did not stop within 60 s");
+                    Server ending = server;
+                    server = null;
+                    await ending.EndAsync(s_patience, "the server did not stop within 60 s");
                     await Task.WhenAll(load).WaitAsync(2 * s_patience);
                     Console.WriteLine($"{Elapsed()} round {round}: stopped under load in {Stopwatch.GetElapsedTime(stopped).TotalSeconds:F1} s");
                     server = await StartServerAsync(arm, port, cpus);
@@ -109,6 +113,8 @@ public static class Soak
                         Fail($"round {round}: no exchange of kind {kind} succeeded");
                 }
                 Stats stats = await SettleAsync(host, port, baseline);
+                if (stats.Transport.Count > 0 != arm.StartsWith("iouring", StringComparison.Ordinal))
+                    Fail("the server does not run on the transport that was asked for");
                 Console.WriteLine($"{Elapsed()} round {round}: {Volatile.Read(ref s_checked):N0} checked; connections {stats.Connections}, descriptors " +
                     $"{stats.Descriptors}, threads {stats.Threads}, working set {stats.WorkingSetMb} MB, heap {stats.HeapMb} MB");
                 // The second round is the reference: by then pools and caches are filled.
@@ -119,6 +125,15 @@ public static class Soak
                 else if (baseline != null && stats.Threads > baseline.Threads + 50)
                     Fail($"there were {baseline.Threads} threads and are {stats.Threads}");
             }
+
+            // The last one has to stop properly as well.
+            if (server is { } last)
+            {
+                server = null;
+                using (Process kill = Process.Start("kill", ["-TERM", $"{last.Process.Id}"]))
+                    await kill.WaitForExitAsync();
+                await last.EndAsync(s_patience, "the server did not stop within 60 s");
+            }
         }
         catch (Exception ex)
         {
@@ -126,8 +141,11 @@ public static class Soak
         }
         finally
         {
-            server.Process.Kill();
-            await server.EndAsync(s_patience, "the server cannot be killed", killed: true);
+            if (server != null)
+            {
+                server.Process.Kill();
+                await server.EndAsync(s_patience, "the server cannot be killed", killed: true);
+            }
         }
 
         foreach (string failure in s_failures.Take(20))
@@ -233,7 +251,8 @@ public static class Soak
             try
             {
                 await play(random, host, port, stop);
-                Interlocked.Increment(ref s_checkedByKind[Math.Min(index % 8, Kinds - 1)]);
+                if (index % 8 < Kinds)
+                    Interlocked.Increment(ref s_checkedByKind[index % 8]);
             }
             catch (Exception ex)
             {

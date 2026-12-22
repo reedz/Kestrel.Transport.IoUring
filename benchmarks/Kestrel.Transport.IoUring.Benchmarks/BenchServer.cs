@@ -105,7 +105,7 @@ public static class BenchServer
             binding?.RingCount ?? 0,
             binding?.SetupFlags ?? 0,
             binding?.UsesProvidedBufferRing ?? false,
-            RingsHaveFiles(),
+            parts.Contains("files") && RingsHaveFiles(),
             Environment.Version.ToString(),
             GCSettings.IsServerGC,
             Environment.ProcessorCount);
@@ -116,7 +116,11 @@ public static class BenchServer
     /// <summary>Whether every ring has a table of registered files. The transport goes on without if the kernel refuses it.</summary>
     private static bool RingsHaveFiles()
     {
-        string[] rings = [.. Directory.GetFiles("/proc/self/fd").Where(static fd => File.ResolveLinkTarget(fd, false)?.Name.Contains("[io_uring]") == true)];
+        string[] rings = [.. Directory.GetFiles("/proc/self/fd").Where(static fd =>
+        {
+            try { return File.ResolveLinkTarget(fd, false)?.Name.Contains("[io_uring]") == true; }
+            catch (IOException) { return false; } // closed in the meantime
+        })];
         return rings.Length > 0 && rings.All(static fd => File.ReadLines($"/proc/self/fdinfo/{Path.GetFileName(fd)}")
             .Any(static line => line.StartsWith("UserFiles:", StringComparison.Ordinal) && line.Split('\t', ':')[^1].Trim() != "0"));
     }

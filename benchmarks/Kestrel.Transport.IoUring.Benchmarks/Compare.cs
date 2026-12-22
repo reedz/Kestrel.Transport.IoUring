@@ -106,11 +106,12 @@ public static partial class Compare
             ratios[workload.Name] = [.. rps];
             RatioEstimate estimate = RatioEstimate.FromRatios(rps);
             RatioEstimate cpu = RatioEstimate.FromRatios(PairRatios(static s => s.ServerCpuUs));
-            double client = samples.Max(s => s.ClientCores) / Math.Min(clientThreads, CountCpus(clientCpus));
-            // A client that is the bottleneck makes both servers look the same. It cannot make one look faster than it is.
-            bool clientLimited = client > 0.95 && estimate.Lower < 1;
-            string verdict = estimate.Lower >= 1 ? "faster" : estimate.Upper < NonInferior ? "SLOWER"
-                : estimate.Lower >= NonInferior && !clientLimited ? "not slower" : "inconclusive";
+            double Client(string arm) => samples.Where(s => s.Arm == arm).Max(s => s.ClientCores) / Math.Min(clientThreads, CountCpus(clientCpus));
+            double client = Math.Max(Client(arms[0]), Client(arms[1]));
+            // An arm whose client is the bottleneck is faster than it looks. For the second arm that does not matter if it wins anyway.
+            bool clientLimited = Client(arms[0]) > 0.95 || Client(arms[1]) > 0.95 && estimate.Lower < 1;
+            string verdict = estimate.Upper < NonInferior ? "SLOWER" : clientLimited ? "inconclusive"
+                : estimate.Lower >= 1 ? "faster" : estimate.Lower >= NonInferior ? "not slower" : "inconclusive";
             allPass &= estimate.Lower >= NonInferior && !clientLimited;
             anyFail |= verdict == "SLOWER";
             string latency = "";
