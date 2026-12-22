@@ -28,6 +28,7 @@ public static partial class Compare
         new("async-64", "/async", 64),
         new("churn-64", "/plaintext", 64, Close: true),
         new("large-64", "/large", 64),
+        new("huge-32", "/huge", 32),
         new("upload-32", "/upload", 32, Script: "wrk.method = 'POST'\nwrk.body = string.rep('x', 65536)\n"),
         new("tls-16", "/plaintext", 16, Tls: true),
         new("tls-64", "/plaintext", 64, Tls: true),
@@ -36,6 +37,7 @@ public static partial class Compare
     ];
 
     private const double NonInferior = 0.98;
+    private const double MaxLatencyRatio = 1.10;
 
     public static async Task<int> RunAsync(string[] args)
     {
@@ -63,6 +65,8 @@ public static partial class Compare
             : only.Split(',').Select(name => s_workloads.Single(w => w.Name == name)).ToArray();
         if (arms.Length != 2)
             throw new ArgumentException("--arms takes exactly two arms, the baseline first.");
+        if (pairs < 2)
+            throw new ArgumentException("--pairs must be at least 2: one pair says nothing about the noise.");
 
         int seed = int.Parse(Get("--seed", Random.Shared.Next().ToString(CultureInfo.InvariantCulture)));
         var random = new Random(seed);
@@ -73,7 +77,7 @@ public static partial class Compare
         var context = new RunContext(serverCpus, clientCpus, clientThreads, warmup, seconds, firstPort);
         var ratios = new Dictionary<string, List<double>>();
         bool allPass = true, anyFail = false;
-        Console.WriteLine($"{"workload",-14} {"rps " + arms[0],12} {"rps " + arms[1],12}  {"ratio",6} {"95% bounds",15}  {"CPU/request",11}  {"client",6}  verdict");
+        Console.WriteLine($"{"workload",-14} {"rps " + arms[0],12} {"rps " + arms[1],12}  {"ratio",6} {"1-sided 95%",15}  {"CPU/request",11}  {"client",6}  verdict");
         foreach (Workload workload in workloads)
         {
             var samples = new List<Sample>();
@@ -97,7 +101,7 @@ public static partial class Compare
 
             double[] PairRatios(Func<Sample, double> value) => samples.GroupBy(s => s.Pair)
                 .Select(p => value(p.Single(s => s.Arm == arms[1])) / value(p.Single(s => s.Arm == arms[0]))).ToArray();
-            double Median(string arm, Func<Sample, double> value) => samples.Where(s => s.Arm == arm).Select(value).Order().ElementAt(pairs / 2);
+            double Median(string arm, Func<Sample, double> value) => MedianOf([.. samples.Where(s => s.Arm == arm).Select(value)]);
             double[] rps = PairRatios(static s => s.Rps);
             ratios[workload.Name] = [.. rps];
             RatioEstimate estimate = RatioEstimate.FromRatios(rps);
@@ -105,15 +109,19 @@ public static partial class Compare
             string verdict = estimate.Lower >= 1 ? "faster" : estimate.Lower >= NonInferior ? "not slower" : estimate.Upper < NonInferior ? "SLOWER" : "inconclusive";
             allPass &= estimate.Lower >= NonInferior;
             anyFail |= verdict == "SLOWER";
-            double client = samples.Max(s => s.ClientCores) / clientThreads;
+            double client = samples.Max(s => s.ClientCores) / Math.Min(clientThreads, CountCpus(clientCpus));
             string latency = "";
             if (load > 0)
-                latency = await CompareLatencyAsync(context, arms, workload, samples, load, pairs, random, log);
+            {
+                (latency, bool? acceptable) = await CompareLatencyAsync(context, arms, workload, samples, load, pairs, random, log);
+                allPass &= acceptable == true;
+                anyFail |= acceptable == false;
+            }
             Console.WriteLine($"{workload.Name,-14} {Median(arms[0], static s => s.Rps),12:N0} {Median(arms[1], static s => s.Rps),12:N0}  {estimate.Ratio,6:F3} " +
                 $"[{estimate.Lower:F3}, {estimate.Upper:F3}]  {cpu.Ratio,11:F3}  {client,6:P0}  {verdict}{(client > 0.95 ? " (client saturated)" : "")}{latency}");
         }
 
-        if (ratios.Count > 1)
+        if (ratios.Count > 0)
         {
             RatioEstimate overall = RatioEstimate.Combine([.. ratios.Values]);
             Console.WriteLine($"{"geometric mean",-14} {"",12} {"",12}  {overall.Ratio,6:F3} [{overall.Lower:F3}, {overall.Upper:F3}]");
@@ -125,14 +133,29 @@ public static partial class Compare
 
     private sealed record RunContext(string ServerCpus, string ClientCpus, int ClientThreads, int Warmup, int Seconds, int FirstPort);
 
-    private static async Task<string> CompareLatencyAsync(
+    private static double MedianOf(double[] values)
+    {
+        Array.Sort(values);
+        int middle = values.Length / 2;
+        return values.Length % 2 == 1 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
+    }
+
+    /// <summary>The number of CPUs in a list such as <c>0-3,8</c>.</summary>
+    private static int CountCpus(string list) => list.Split(',').Sum(static part =>
+    {
+        int[] ends = [.. part.Split('-').Select(static end => int.Parse(end, CultureInfo.InvariantCulture))];
+        return ends[^1] - ends[0] + 1;
+    });
+
+    /// <summary>Acceptable: true, false, or null if the samples do not tell.</summary>
+    private static async Task<(string Text, bool? Acceptable)> CompareLatencyAsync(
         RunContext context, string[] arms, Workload workload, List<Sample> samples, double load, int pairs, Random random, StreamWriter log)
     {
         // wrk2 calibrates for ten seconds before it records anything.
         RunContext longer = context with { Seconds = Math.Max(context.Seconds, 20) };
         int rate = (int)(load * arms.Min(arm => samples.Where(s => s.Arm == arm).Average(s => s.Rps)));
         var ratios = new List<double>();
-        for (int pair = 0; pair < Math.Max(3, pairs / 3); pair++)
+        for (int pair = 0; pair < Math.Max(3, pairs / 2); pair++)
         {
             var p99 = new Dictionary<string, double>();
             foreach (string arm in random.Next(2) == 0 ? arms : [arms[1], arms[0]])
@@ -140,14 +163,15 @@ public static partial class Compare
                 Sample sample = await MeasureAsync(longer, pair, arm, workload, rate);
                 await log.WriteLineAsync(JsonSerializer.Serialize(sample with { Workload = $"{workload.Name}@{rate}" }));
                 if (sample.Failure != null || sample.Errors > 0 || sample.Rps < rate * 0.95) // connecting takes its share of the time
-                    return $"; p99 at {rate:N0}/s: {arm} did not sustain it";
+                    return ($"; p99 at {rate:N0}/s: {arm} did not sustain it", arm == arms[1] ? false : null);
                 p99[arm] = sample.P99Ms;
             }
             ratios.Add(p99[arms[1]] / p99[arms[0]]);
         }
 
         RatioEstimate estimate = RatioEstimate.FromRatios(ratios);
-        return $"; p99 at {rate:N0}/s: {estimate.Ratio:F2} [{estimate.Lower:F2}, {estimate.Upper:F2}]";
+        return ($"; p99 at {rate:N0}/s: {estimate.Ratio:F2} [{estimate.Lower:F2}, {estimate.Upper:F2}]",
+            estimate.Upper <= MaxLatencyRatio ? true : estimate.Lower > MaxLatencyRatio ? false : null);
     }
 
     private static int s_samples;
@@ -168,8 +192,7 @@ public static partial class Compare
             {
                 server = await ReadyAsync(process);
                 ServerInfo info = JsonSerializer.Deserialize<ServerInfo>(server)!;
-                if (info.Transport != build[0].Split('+')[0])
-                    throw new InvalidOperationException($"the server uses {info.Transport}");
+                VerifyConfiguration(build[0].Split('+'), info);
 
                 // TLS has more code to compile while the server is already busy.
                 await LoadAsync(context, workload, port, workload.Tls ? context.Warmup * 3 / 2 : context.Warmup, rate: null);
@@ -195,6 +218,22 @@ public static partial class Compare
         {
             return new(pair, arm, workload.Name, 0, 0, 0, 0, 0, 0, 0, 0, server, $"{ex.GetType().Name}: {ex.Message}");
         }
+    }
+
+    /// <summary>The kernel drops what it does not support; the sample would then carry the wrong name.</summary>
+    private static void VerifyConfiguration(string[] arm, ServerInfo info)
+    {
+        const uint SqPoll = 1 << 1, DeferTaskRun = 1 << 13;
+        bool matches = info.Transport == arm[0] && arm.Skip(1).All(variant => variant switch
+        {
+            "plain" => info.SetupFlags == 0,
+            "defer" => (info.SetupFlags & DeferTaskRun) != 0,
+            "sqpoll" => (info.SetupFlags & SqPoll) != 0,
+            _ when variant.StartsWith("rings", StringComparison.Ordinal) => info.Rings == int.Parse(variant[5..], CultureInfo.InvariantCulture),
+            _ => true,
+        });
+        if (!matches)
+            throw new InvalidOperationException($"the server is not what was asked for: {info}");
     }
 
     // When started through "dotnet x.dll" the entry point is that assembly; an apphost needs no argument.

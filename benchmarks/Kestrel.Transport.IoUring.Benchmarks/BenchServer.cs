@@ -120,6 +120,7 @@ public static class BenchServer
             case "defer": options.EnableSingleIssuer = options.EnableDeferTaskRun = true; break;
             case "plain": options.EnableSingleIssuer = options.EnableDeferTaskRun = false; break;
             case "files": options.EnableRegisteredFiles = true; break;
+            case "singleaccept": options.EnableMultishotAccept = false; break;
             case "sqpoll": options.EnableSqPoll = true; break;
             case var _ when variant.StartsWith("rings", StringComparison.Ordinal): options.ThreadCount = int.Parse(variant[5..]); break;
             case var _ when variant.StartsWith("recv", StringComparison.Ordinal): options.ReceiveBufferSize = int.Parse(variant[4..]); break;
@@ -129,6 +130,7 @@ public static class BenchServer
 
     private static readonly byte[] s_plaintext = "Hello, World!"u8.ToArray();
     private static readonly byte[] s_large = new byte[118_047];
+    private static readonly byte[] s_huge = new byte[1_000_000];
     private static readonly byte[] s_hashed = new byte[2 * 1024 * 1024];
 
     private static async Task HandleAsync(HttpContext context)
@@ -159,6 +161,11 @@ public static class BenchServer
             case "/large":
                 response.ContentLength = s_large.Length;
                 await response.Body.WriteAsync(s_large);
+                break;
+            case "/huge":
+                // More than either transport lets wait in its output buffer.
+                response.ContentLength = s_huge.Length;
+                await response.Body.WriteAsync(s_huge);
                 break;
             case "/compute":
                 // About a millisecond of work per request: the transport has to compete for the processor.
