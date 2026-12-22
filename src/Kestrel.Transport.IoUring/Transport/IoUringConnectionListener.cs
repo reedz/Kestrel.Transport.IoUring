@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Pipelines;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -41,13 +42,14 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
 
     // Connections that need RECV resubmitted (after async pipe flush completes).
     private readonly ConcurrentQueue<(long ConnectionId, long Generation)> _recvResubmitQueue = new();
-    private readonly ConcurrentQueue<CloseRequest> _closeRequestQueue = new();
+    // Connections whose recorded shutdown the loop still has to apply (IoUringConnection.Abort, any thread).
+    private readonly ConcurrentQueue<(long ConnectionId, long Generation)> _shutdownRequestQueue = new();
 
     // Pipe scheduler — routes output pipe reader continuations to the IO loop thread.
     private IoUringPipeScheduler? _pipeScheduler;
 
-    // Connections awaiting close after in-flight ops drain.
-    private readonly Dictionary<long, IoUringConnection> _closingConnections = [];
+    private readonly PipeScheduler _applicationScheduler;
+    private ThrottledWarning _rejectionWarning = new(TimeSpan.FromSeconds(10));
 
     // Connections whose RECV failed due to SQ-full or whose RECV_CANCEL needs retry.
     private readonly ListenerRecvRetryState _recvRetryState = new();
@@ -69,9 +71,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     // Provided buffer ring for multishot recv — kernel picks buffers from this pool.
     private ProvidedBufferRing? _bufferRing;
     private const ushort RECV_BUF_GROUP_ID = 0;
-    private const int ENOBUFS = 105; // errno for buffer ring exhaustion
-    private const int EPIPE = 32;
-    private const int ECONNRESET = 104;
 
     private int _activeConnectionCount;
     private int _consecutiveErrors;
@@ -143,7 +142,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     /// <summary>True when connections of this listener receive through the provided-buffer ring (multishot).</summary>
     internal bool UsesBufferRing => _bufferRing != null;
     private int _unbindStarted;
-    private int _disposeStarted;
+    private readonly object _disposeLock = new();
+    private Task? _disposeTask;
     private bool _ioLoopStarted;
 
     // Unbind only stops accepting: the IO loop keeps serving established connections until DisposeAsync
@@ -170,11 +170,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     // (null when disabled). RecvDiagnostics shares the LogPoolStatsInterval flag.
     private Timer? _diagTimer;
     private Timer? _recvDiagTimer;
-
-    private readonly record struct CloseRequest(
-        long ConnectionId,
-        long Generation,
-        ConnectionAbortedException? Reason);
 
     // Process-wide count of accept pauses (accept channel full; see DeliverAccepted).
     internal static long s_acceptPauses;
@@ -204,6 +199,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         _maxConnections = options.MaxConnections;
         _receiveBufferSize = options.ReceiveBufferSize;
         _options = options;
+        _applicationScheduler = options.UnsafeInlineScheduling
+            ? new InlineApplicationScheduler(logger)
+            : PipeScheduler.ThreadPool;
         // First, before anything that needs releasing: the factory may throw.
         _memoryPool = options.MemoryPoolFactory?.Invoke() ?? new PinnedBlockMemoryPool();
         _eventFd = -1;
@@ -224,7 +222,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 new BoundedChannelOptions(options.AcceptQueueCapacity)
                 {
                     FullMode = BoundedChannelFullMode.Wait,
-                    SingleReader = true,
+                    // AcceptAsync and disposal, which takes out what nobody accepted.
+                    SingleReader = false,
                     SingleWriter = true,
                 });
 
@@ -637,9 +636,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         WakeIoLoop();
     }
 
-    private void RequestClose(long connectionId, long generation, ConnectionAbortedException? reason)
+    private void RequestShutdown(long connectionId, long generation)
     {
-        _closeRequestQueue.Enqueue(new CloseRequest(connectionId, generation, reason));
+        _shutdownRequestQueue.Enqueue((connectionId, generation));
         WakeIoLoop();
     }
 
@@ -725,7 +724,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                     FlushPendingAccepts();
                     // Drain pipe scheduler work items (send loop continuations).
                     _pipeScheduler?.DrainWorkItems();
-                    DrainCloseRequestQueue();
+                    DrainShutdownRequests();
                     DrainRecvResubmitQueue();
                     RetryControlOperations();
 
@@ -788,7 +787,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                     // may have resumed send loops that filled new SQEs via PipeScheduler.
                     _pipeScheduler?.DrainWorkItems();
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
                     break;
                 }
@@ -812,6 +811,10 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             // A dead loop can no longer cancel its accept request, so stop the port accepting first (no-op once
             // unbind has released the listening socket).
             StopAcceptingAfterLoopExit();
+            _stopping = true;
+            // Nor will another connection be accepted, whatever ended the loop: release a waiting AcceptAsync.
+            _acceptChannel.Writer.TryComplete();
+            DiscardParkedAccepts();
 
             TeardownOutcome outcome;
             try
@@ -830,12 +833,14 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             // rings, which must not be starved by a ring that stopped or was quarantined) and gauge share now.
             ReleaseResidualAccounting();
 
-            // The loop can make no further progress. Release anything still awaiting finalization so a
-            // Kestrel connection DisposeAsync cannot hang; the sockets are closed later by DisposeAsync.
+            // The loop can make no further progress: settle what it could not finish, so that no application waits for it.
             foreach (var conn in _connectionSlots)
-                conn?.MarkFinalized();
-            foreach (var conn in _closingConnections.Values)
-                conn.MarkFinalized();
+            {
+                if (outcome == TeardownOutcome.Quiesced)
+                    conn?.ForceCleanupAfterRingClosed();
+                else
+                    conn?.AbandonAfterFailedTeardown();
+            }
             // Nothing will service lifecycle commands again: an unbind or dispose waiting for the IO loop to
             // stop accepting or to drain connections would otherwise wait forever. The listen socket is
             // released by DisposeAsync.
@@ -890,8 +895,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 _ring.Submit();
                 _ring.EnterForTeardown();
                 progressed = DrainTeardownCompletions();
-                _pipeScheduler?.DrainWorkItems();
-                DrainCloseRequestQueue();
+                DrainLoopQueues();
                 consecutiveFailures = 0;
             }
             catch (Exception ex)
@@ -909,6 +913,10 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         if (outstanding == 0)
         {
             _ring.SealSubmissions();
+            // The last completions may have queued the work that finalizes their connections.
+            while (DrainLoopQueues())
+            {
+            }
             // Unregistering fixed files is reserved to the issuer on newer SINGLE_ISSUER kernels, so the remaining
             // sockets are closed here, on the thread that owns the ring.
             CloseRemainingSockets();
@@ -920,23 +928,45 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             "still use are kept alive for the rest of the process instead of being released.",
             outstanding,
             TeardownDrainTimeout);
+        // Close sockets accepted by completions already posted. Entering the ring for this is the issuer's privilege on a
+        // SINGLE_ISSUER ring, so it happens here and not on the disposing thread.
+        RunDisposeCleanupStep("quarantine completion snapshot drain", () =>
+        {
+            var result = ListenerStoppedCompletionDrain.Drain(_ring);
+            if (result.Failure is not null)
+                throw result.Failure;
+            if (result.MaterializationErrno != 0)
+                _logger.LogWarning("Materializing completions of a quarantined ring failed with errno {Errno}.", result.MaterializationErrno);
+        });
         return false;
     }
 
-    private void CloseRemainingSockets()
+    /// <summary>Runs everything other threads and completions queued for the loop. Returns whether there was anything.</summary>
+    private bool DrainLoopQueues()
     {
-        var connections = new HashSet<IoUringConnection>(_closingConnections.Values);
+        bool any = _pipeScheduler is { HasWork: true } || !_shutdownRequestQueue.IsEmpty || !_recvResubmitQueue.IsEmpty;
+        _pipeScheduler?.DrainWorkItems();
+        DrainShutdownRequests();
+        DrainRecvResubmitQueue();
+        return any;
+    }
+
+    private void CloseRemainingSockets() =>
+        ListenerDisposeCleanup.RunIsolatedPerItem(
+            LiveConnections(),
+            "connection close",
+            RunDisposeCleanupStep,
+            static conn => conn.CloseSocketFd());
+
+    private List<IoUringConnection> LiveConnections()
+    {
+        var connections = new List<IoUringConnection>();
         foreach (var conn in _connectionSlots)
         {
             if (conn != null)
                 connections.Add(conn);
         }
-
-        ListenerDisposeCleanup.RunIsolatedPerItem(
-            connections,
-            "connection close",
-            RunDisposeCleanupStep,
-            static conn => conn.CloseSocketFd());
+        return connections;
     }
 
     private void AbortRemainingConnections()
@@ -948,19 +978,13 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
 
             try
             {
-                conn.BeginTransportAbort(new ConnectionAbortedException("Transport is shutting down."));
-                if (!_closingConnections.ContainsKey(conn.NumericConnectionId))
-                    BeginCloseConnection(conn.NumericConnectionId, conn);
+                ShutDown(conn, new ConnectionAbortedException("Transport is shutting down."));
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Aborting connection {Id} during shutdown failed.", conn.NumericConnectionId);
+                _logger.LogWarning(ex, "Aborting connection {Id} during shutdown failed.", conn.ConnectionId);
             }
         }
-
-        // Completes the receive and send requests still parked on the sockets (graceful closes included).
-        foreach (var conn in _closingConnections.Values.ToArray())
-            conn.ShutdownSocket();
     }
 
     private void SubmitTeardownCancels()
@@ -1055,6 +1079,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             if (!_acceptStopBegun)
             {
                 _acceptStopBegun = true;
+                DiscardParkedAccepts();
                 TryCompleteAcceptStop();
             }
             // Re-attempts the cancel while the accept request is still live (SQ was full, or the
@@ -1067,16 +1092,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             _forceCloseBegun = true;
             foreach (var conn in _connectionSlots)
             {
-                // Connections the application has disposed keep draining their final response; everything else is
-                // aborted, including connections already closing because the peer ended its side, whose send loop
-                // would otherwise wait for an application that is not going to complete it.
+                // Connections the application has disposed may finish sending; everything else is aborted.
                 if (conn != null && !conn.ApplicationDisposed)
-                {
-                    _closeRequestQueue.Enqueue(new CloseRequest(
-                        conn.NumericConnectionId,
-                        conn.Generation,
-                        new ConnectionAbortedException("Transport is shutting down.")));
-                }
+                    ShutDown(conn, new ConnectionAbortedException("Transport is shutting down."));
             }
 
             if (_activeConnectionCount == 0)
@@ -1165,61 +1183,87 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         catch (ObjectDisposedException) { }
     }
 
-    /// <summary>Resubmits RECV SQEs for connections that had async flush (back-pressure resolved).</summary>
+    /// <summary>Resumes receiving on connections whose paused flush has completed.</summary>
     private void DrainRecvResubmitQueue()
     {
         while (_recvResubmitQueue.TryDequeue(out var request))
         {
             var conn = GetConnection(request.ConnectionId);
-            if (conn != null &&
-                conn.Generation == request.Generation &&
-                !conn.IsClosing)
-            {
-                var outcome = conn.ResumeReceiveAfterFlush();
-                if (outcome == IoUringConnection.RecvOutcome.Closed)
-                {
-                    BeginCloseConnection(request.ConnectionId, conn);
-                    continue;
-                }
-                if (outcome == IoUringConnection.RecvOutcome.Continue && conn.ReceiveEofPending)
-                {
-                    // Everything queued ahead of the peer's EOF has been delivered; complete it now.
-                    _inputPipeComplete(conn);
-                    BeginCloseConnection(request.ConnectionId, conn);
-                    continue;
-                }
-                if (outcome == IoUringConnection.RecvOutcome.Deferred ||
-                    conn.HasRecvInFlight ||
-                    conn.RecvCancelPending)
-                {
-                    continue;
-                }
+            if (conn == null || conn.Generation != request.Generation)
+                continue;
 
-                if (conn.UsingBufferRing && _bufferRing != null)
-                {
-                    if (!conn.SubmitBufferRingRecv(RECV_BUF_GROUP_ID))
-                        _recvRetryState.AddRecvRetry(request.ConnectionId);
-                }
-                else if (!conn.SubmitRecv())
-                    _recvRetryState.AddRecvRetry(request.ConnectionId);
+            switch (conn.ResumeReceiveAfterFlush())
+            {
+                case IoUringConnection.RecvOutcome.Continue:
+                    ArmReceive(conn);
+                    break;
+                case IoUringConnection.RecvOutcome.Ended:
+                    OnReceiveEnded(conn);
+                    break;
+                case IoUringConnection.RecvOutcome.Shutdown:
+                    ApplyShutdown(conn);
+                    break;
             }
         }
     }
 
-    private void DrainCloseRequestQueue()
+    private void DrainShutdownRequests()
     {
-        while (_closeRequestQueue.TryDequeue(out var request))
+        while (_shutdownRequestQueue.TryDequeue(out var request))
         {
             var conn = GetConnection(request.ConnectionId);
-            if (conn == null || conn.Generation != request.Generation)
-                continue;
-
-            if (request.Reason == null)
-                conn.BeginApplicationDispose();
-            else
-                conn.BeginTransportAbort(request.Reason);
-            BeginCloseConnection(request.ConnectionId, conn);
+            if (conn != null && conn.Generation == request.Generation)
+                ApplyShutdown(conn);
         }
+    }
+
+    private void ShutDown(IoUringConnection conn, Exception reason)
+    {
+        conn.RecordShutdown(reason);
+        ApplyShutdown(conn);
+    }
+
+    /// <summary>Carries out a recorded shutdown: ends the TCP connection, sending and receiving.</summary>
+    private void ApplyShutdown(IoUringConnection conn)
+    {
+        conn.ApplyShutdown();
+        conn.EndReceive(null);
+        OnReceiveEnded(conn);
+    }
+
+    /// <summary>
+    /// Receiving has ended or is ending: forgets retries, stops a receive the kernel still has armed (after a shutdown it ends
+    /// by itself), and finalizes the connection if nothing else is left.
+    /// </summary>
+    private void OnReceiveEnded(IoUringConnection conn)
+    {
+        _recvRetryState.OnConnectionClosing(conn.NumericConnectionId);
+        if (conn.HasRecvInFlight && !conn.ShutdownApplied)
+            CancelReceive(conn);
+        TryFinalize(conn);
+    }
+
+    private void CancelReceive(IoUringConnection conn)
+    {
+        if (!conn.RecvCancelPending && !conn.SubmitRecvCancel())
+            _recvRetryState.AddRecvCancelRetry(conn.NumericConnectionId, new(conn.Generation, conn.RecvEpoch));
+    }
+
+    /// <summary>Arms a receive if the connection may have one; retried later if the submission queue is full.</summary>
+    private void ArmReceive(IoUringConnection conn)
+    {
+        if (!conn.CanArmReceive)
+            return;
+
+        if (_bufferRing != null ? conn.SubmitBufferRingRecv(RECV_BUF_GROUP_ID) : conn.SubmitRecv())
+            return;
+
+        if (_bufferRing != null)
+            Diagnostics.RecvDiagnostics.OnMultishotRearmSqFull();
+        else
+            Diagnostics.RecvDiagnostics.OnSingleshotRearmSqFull();
+        _recvRetryState.AddRecvRetry(conn.NumericConnectionId);
+        ReportRecvRetryDepth();
     }
 
     /// <summary>Retries RECV submissions that previously failed (SQ full, or the buffer pool ran dry).</summary>
@@ -1351,7 +1395,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             errno is IoUringConstants.EMFILE or
                 IoUringConstants.ENFILE or
                 IoUringConstants.ENOMEM or
-                ENOBUFS;
+                IoUringConstants.ENOBUFS;
         _acceptErrorBackoffMs = resourceExhausted
             ? Math.Min(_acceptErrorBackoffMs == 0 ? 10 : _acceptErrorBackoffMs * 2, 1000)
             : 10;
@@ -1377,9 +1421,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         foreach (var conn in _connectionSlots)
         {
             if (conn != null)
-                conn.BeginTransportAbort(new ConnectionAbortedException(
-                    "The io_uring completion queue lost an event.",
-                    error));
+                ShutDown(conn, new ConnectionAbortedException("The io_uring completion queue lost an event.", error));
         }
         _connectionsDrained.TrySetResult();
         _cts.Cancel();
@@ -1433,7 +1475,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             if (++processedCompletions % CompletionFairnessBatch == 0)
             {
                 _pipeScheduler?.DrainWorkItems();
-                DrainCloseRequestQueue();
+                DrainShutdownRequests();
                 DrainRecvResubmitQueue();
                 // A CQ that is never empty must not starve an unbind or dispose waiting for the loop, nor parked
                 // accepts waiting for room in the accept channel.
@@ -1493,7 +1535,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             if (cqe.Res < 0 && !_cts.IsCancellationRequested)
                 _logger.LogWarning("eventfd read failed with errno {Errno}; rearming.", -cqe.Res);
             _pipeScheduler?.DrainWorkItems();
-            DrainCloseRequestQueue();
+            DrainShutdownRequests();
             DrainRecvResubmitQueue();
             // AcceptAsync wakes the loop through the eventfd when it makes room for parked accepts.
             FlushPendingAccepts();
@@ -1542,13 +1584,16 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         switch (opType)
         {
             case IoUringConnection.OpType.Recv:
-                HandleRecv(connectionId, cqe.Res, cqe.Flags);
+                HandleRecv(conn, cqe.Res, cqe.Flags);
                 break;
             case IoUringConnection.OpType.Send:
-                HandleSend(connectionId, cqe.Res, cqe.Flags);
+                conn.CompleteSend(cqe.Res);
+                TryFinalize(conn);
                 break;
             case IoUringConnection.OpType.Cancel:
-                HandleCancel(connectionId);
+                conn.RecvCancelPending = false;
+                ArmReceive(conn);
+                TryFinalize(conn);
                 break;
             default:
                 _logger.LogWarning(
@@ -1593,13 +1638,10 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         if (conn == null || (ushort)conn.Generation != wireGeneration)
             return;
 
-        conn.BeginTransportAbort(new ConnectionAbortedException(
-            "The transport failed to process an io_uring completion.",
-            error));
-        BeginCloseConnection(connectionId, conn);
+        ShutDown(conn, new ConnectionAbortedException("The transport failed to process an io_uring completion.", error));
     }
 
-    private unsafe void HandleAccept(int result, uint cqeFlags)
+    private void HandleAccept(int result, uint cqeFlags)
     {
         bool more = (cqeFlags & IoUringConstants.IORING_CQE_F_MORE) != 0;
         _acceptInFlight = more;
@@ -1661,104 +1703,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 return;
             }
 
-            // Admission first (shared by every ring of the listener), before any connection resource exists. It is
-            // released exactly once: here on any failure before SetConnection, else by RemoveConnection or disposal.
-            if (!_admission.TryReserve())
-            {
-                _logger.LogWarning(
-                    "Connection limit ({Limit}) reached; rejecting new connection.",
-                    _admission.Limit);
-                Libc.close(socketFd);
-            }
-            else if (!_freeSlots.TryPop(out int slot))
-            {
-                _admission.Release();
-                _logger.LogWarning("No free connection slot ({Limit}); rejecting new connection.", _maxConnections);
-                Libc.close(socketFd);
-            }
-            else
-            {
-                // SocketTransportOptions.NoDelay (default true). Accepted sockets otherwise inherit the listening
-                // socket's setting, which is Nagle on.
-                if (_options.NoDelay && !SetTcpNoDelay(socketFd))
-                {
-                    _logger.LogWarning(
-                        "TCP_NODELAY failed for accepted fd {Fd} with errno {Errno}.",
-                        socketFd,
-                        Marshal.GetLastPInvokeError());
-                    _freeSlots.Push(slot);
-                    _admission.Release();
-                    Libc.close(socketFd);
-                    goto AcceptCompleted;
-                }
-
-                var (remoteEndPoint, localEndPoint) = GetSocketEndpoints(socketFd);
-                // connId now IS the slot index (no monotonic counter). Logging uses
-                // $"iouring:{slot}" which is fine — slot reuse collides only after a
-                // connection has fully closed and returned its slot.
-                long connId = slot;
-
-                // Register the accepted socket fd for IOSQE_FIXED_FILE.
-                int fileIndex = _ring.HasRegisteredFiles ? _ring.RegisterFd(socketFd) : -1;
-
-                IoUringConnection conn;
-                try
-                {
-                    conn = new IoUringConnection(
-                        connId,
-                        socketFd,
-                        fileIndex,
-                        _ring,
-                        remoteEndPoint,
-                        localEndPoint ?? EndPoint,
-                        _receiveBufferSize,
-                        _pipeScheduler!,
-                        _options.UnsafeInlineScheduling,
-                        _logger,
-                        useBufferRing: _bufferRing != null,
-                        maxReadBufferSize: _options.MaxReadBufferSize,
-                        maxWriteBufferSize: _options.MaxWriteBufferSize,
-                        memoryPool: _memoryPool);
-                }
-                catch
-                {
-                    if (fileIndex >= 0)
-                        _ring.UnregisterFd(fileIndex);
-                    _freeSlots.Push(slot);
-                    _admission.Release();
-                    Libc.close(socketFd);
-                    throw;
-                }
-
-                SetConnection(connId, conn);
-                conn.InitializeIoCallbacks(
-                    RequestRecvResubmit,
-                    RequestSendRetry,
-                    RequestClose);
-
-                conn.StartSendLoop();
-
-                // Submit multishot recv if buffer ring is available; otherwise single-shot.
-                if (_bufferRing != null)
-                {
-                    if (!conn.SubmitBufferRingRecv(RECV_BUF_GROUP_ID))
-                    {
-                        Diagnostics.RecvDiagnostics.OnMultishotRearmSqFull();
-                        _recvRetryState.AddRecvRetry(connId);
-                        ReportRecvRetryDepth();
-                    }
-                }
-                else if (!conn.SubmitRecv())
-                {
-                    Diagnostics.RecvDiagnostics.OnSingleshotRearmSqFull();
-                    _recvRetryState.AddRecvRetry(connId);
-                    ReportRecvRetryDepth();
-                }
-
-                DeliverAccepted(conn);
-            }
-
-        AcceptCompleted:
+            AcceptConnection(socketFd);
             _acceptMultishotActive = more;
         }
 
@@ -1766,6 +1711,100 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         // outstanding (ResumeAcceptIfIdle runs when that completes).
         if (!more && !delayedRetry)
             ResumeAcceptIfIdle();
+    }
+
+    /// <summary>
+    /// Turns an accepted descriptor into a connection and hands it over. Whatever fails, everything acquired so far is given
+    /// back before anything is logged.
+    /// </summary>
+    private void AcceptConnection(int socketFd)
+    {
+        bool admitted = false;
+        int slot = -1;
+        int fileIndex = -1;
+        IoUringConnection? conn = null;
+        try
+        {
+            // Admission first (shared by every ring of the listener), before any connection resource exists. It is
+            // released exactly once: below on any failure before SetConnection, else by RemoveConnection or disposal.
+            admitted = _admission.TryReserve();
+            if (!admitted || !_freeSlots.TryPop(out slot))
+            {
+                if (admitted)
+                    _admission.Release();
+                Libc.close(socketFd);
+                if (_rejectionWarning.ShouldLog(out long suppressed))
+                {
+                    _logger.LogWarning(
+                        "Connection limit ({Limit}) reached; rejecting new connections ({Suppressed} more since the last warning).",
+                        _admission.Limit,
+                        suppressed);
+                }
+                return;
+            }
+
+            // SocketTransportOptions.NoDelay (default true). Accepted sockets otherwise inherit the listening
+            // socket's setting, which is Nagle on.
+            if (_options.NoDelay && !SetTcpNoDelay(socketFd))
+                throw IoUringConnection.ToException(Marshal.GetLastPInvokeError());
+
+            var (remoteEndPoint, localEndPoint) = GetSocketEndpoints(socketFd);
+            if (_ring.HasRegisteredFiles)
+                fileIndex = _ring.RegisterFd(socketFd);
+            var created = new IoUringConnection(
+                slot,
+                socketFd,
+                fileIndex,
+                _ring,
+                remoteEndPoint,
+                localEndPoint ?? EndPoint,
+                _receiveBufferSize,
+                _pipeScheduler!,
+                _applicationScheduler,
+                _logger,
+                useBufferRing: _bufferRing != null,
+                maxReadBufferSize: _options.MaxReadBufferSize,
+                maxWriteBufferSize: _options.MaxWriteBufferSize,
+                memoryPool: _memoryPool,
+                receiveBudget: _options.ReceiveBudget,
+                finOnError: _options.FinOnError);
+            SetConnection(slot, created);
+            conn = created;
+            conn.InitializeIoCallbacks(RequestRecvResubmit, RequestSendRetry, RequestShutdown, TryFinalize);
+            conn.StartSendLoop();
+            ArmReceive(conn);
+            DeliverAccepted(conn);
+        }
+        catch (Exception ex)
+        {
+            if (conn != null)
+            {
+                // It is in its slot, so it ends like any other connection.
+                conn.Discard("The connection could not be set up.");
+            }
+            else
+            {
+                if (fileIndex >= 0)
+                    _ring.UnregisterFd(fileIndex);
+                if (slot >= 0)
+                    _freeSlots.Push(slot);
+                if (admitted)
+                    _admission.Release();
+                Libc.close(socketFd);
+            }
+
+            // A peer that is gone already (ECONNRESET, ENOTCONN) is routine; anything else is worth knowing about.
+            _logger.Log(ex is SocketException or ConnectionResetException ? LogLevel.Debug : LogLevel.Error, ex, "Setting up an accepted connection failed.");
+        }
+    }
+
+    /// <summary>Aborts and disposes connections that wait for room in the accept channel: nobody will accept them now.</summary>
+    private void DiscardParkedAccepts()
+    {
+        while (_pendingAccepts.TryDequeue(out IoUringConnection? conn))
+            conn.Discard("The listener stopped before the connection was accepted.");
+        _acceptPaused = false;
+        Volatile.Write(ref _acceptPausedSignal, 0);
     }
 
     /// <summary>
@@ -1779,6 +1818,12 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     {
         if (_pendingAccepts.Count == 0 && _acceptChannel.Writer.TryWrite(conn))
             return;
+        if (_stopping)
+        {
+            // Unbind completed the channel after this accept was dispatched: it is closed, not full.
+            conn.Discard("The listener stopped before the connection was accepted.");
+            return;
+        }
 
         _pendingAccepts.Enqueue(conn);
         if (_acceptPaused)
@@ -1824,233 +1869,137 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         SubmitAccept();
     }
 
-    /// <summary>Returns true if a submission was queued (caller should call Submit).</summary>
-    private bool HandleRecv(long connectionId, int result, uint cqeFlags)
+    private void HandleRecv(IoUringConnection conn, int result, uint cqeFlags)
     {
         bool more = (cqeFlags & IoUringConstants.IORING_CQE_F_MORE) != 0;
         bool hasBuffer = (cqeFlags & IoUringConstants.IORING_CQE_F_BUFFER) != 0;
-        ushort bufferId = (ushort)(cqeFlags >> IoUringConstants.IORING_CQE_BUFFER_SHIFT);
+        if (!more)
+            conn.HasRecvInFlight = false;
 
-        // Check closing connections first.
-        if (_closingConnections.TryGetValue(connectionId, out var closingConn))
+        if (result <= 0 || (conn.UsingBufferRing && !hasBuffer))
         {
-            if (!more) closingConn.HasRecvInFlight = false;
-            if (hasBuffer && _bufferRing != null)
-                _bufferRing.RecycleBuffer(bufferId);
-            TryFinalizeClose(connectionId, closingConn);
-            return false;
+            if (hasBuffer)
+                _bufferRing?.RecycleBuffer((ushort)(cqeFlags >> IoUringConstants.IORING_CQE_BUFFER_SHIFT));
+            HandleRecvWithoutData(conn, result);
+            return;
         }
 
-        var conn = GetConnection(connectionId);
-        if (conn == null)
-        {
-            if (hasBuffer && _bufferRing != null)
-                _bufferRing.RecycleBuffer(bufferId);
-            return false;
-        }
-
-        // ── Provided-buffer recv ──
+        IoUringConnection.RecvOutcome outcome;
         if (conn.UsingBufferRing)
         {
-            if (!more) conn.HasRecvInFlight = false;
-
-            if (result <= 0)
+            ushort bufferId = (ushort)(cqeFlags >> IoUringConstants.IORING_CQE_BUFFER_SHIFT);
+            _recvErrorBackoffMs = 0;
+            _enobufsStreak = 0;
+            Volatile.Write(ref _recvRetryNotBeforeTimestamp, 0);
+            try
             {
-                if (hasBuffer && _bufferRing != null)
-                    _bufferRing.RecycleBuffer(bufferId);
-
-                // ENOBUFS: the buffer pool was empty when this socket became readable, which terminated
-                // its multishot receive. Retried by progress once the CQ drains and buffers are recycled.
-                if (result == -ENOBUFS)
-                {
-                    Diagnostics.RecvDiagnostics.OnRecvEnobufs();
-                    _recvRetryState.AddRecvRetry(connectionId);
-                    OnBufferExhausted();
-                    ReportRecvRetryDepth();
-                    return false;
-                }
-
-                if (result == -IoUringConstants.ECANCELED && !conn.IsClosing)
-                {
-                    if (!conn.RecvRearmPending && !conn.RecvCancelPending)
-                    {
-                        if (!conn.SubmitBufferRingRecv(RECV_BUF_GROUP_ID))
-                            _recvRetryState.AddRecvRetry(connectionId);
-                    }
-                    return false;
-                }
-
-                if (result == 0) Diagnostics.RecvDiagnostics.OnRecvCleanClose();
-                else if (result == -EPIPE) Diagnostics.RecvDiagnostics.OnRecvEpipe();
-                else if (result == -ECONNRESET) Diagnostics.RecvDiagnostics.OnRecvEconnreset();
-                else Diagnostics.RecvDiagnostics.OnRecvOtherError();
-
-                // A clean EOF can overtake data still queued behind pipe backpressure (the multishot receive
-                // keeps posting until its cancel lands). Deliver that data first; a reset discards it anyway.
-                // Like SocketTransport, whose receive loop awaits the paused flush before it can read the FIN,
-                // the closure is not observable until the application drains the input.
-                if (result == 0 && conn.TryDeferReceiveEof())
-                    return false;
-
-                _inputPipeComplete(conn);
-                BeginCloseConnection(connectionId, conn);
-                return false;
+                outcome = conn.OnReceived(_bufferRing!.GetBuffer(bufferId)[..result]);
             }
-
-            if (!hasBuffer || _bufferRing == null)
+            finally
             {
-                _logger.LogError(
-                    "Provided-buffer recv completed without a valid buffer for connection {Id}.",
-                    connectionId);
-                BeginCloseConnection(connectionId, conn);
-                return false;
+                _bufferRing!.RecycleBuffer(bufferId);
             }
-
-            if (hasBuffer && _bufferRing != null)
-            {
-                _recvErrorBackoffMs = 0;
-                _enobufsStreak = 0;
-                Volatile.Write(ref _recvRetryNotBeforeTimestamp, 0);
-                IoUringConnection.RecvOutcome bufferOutcome;
-                try
-                {
-                    var bufSpan = _bufferRing.GetBuffer(bufferId).Slice(0, result);
-                    bufferOutcome = conn.OnRecvCompleteFromBuffer(bufSpan);
-                }
-                finally
-                {
-                    _bufferRing.RecycleBuffer(bufferId);
-                }
-
-                if (bufferOutcome == IoUringConnection.RecvOutcome.Deferred)
-                {
-                    Diagnostics.RecvDiagnostics.OnAsyncFlushPending();
-                    if (more && !conn.RecvCancelPending && !conn.SubmitRecvCancel())
-                        _recvRetryState.AddRecvCancelRetry(
-                            connectionId,
-                            new(conn.Generation, conn.RecvEpoch));
-                }
-                else if (bufferOutcome == IoUringConnection.RecvOutcome.Closed)
-                {
-                    BeginCloseConnection(connectionId, conn);
-                    return false;
-                }
-                else if (!more)
-                {
-                    if (!conn.SubmitBufferRingRecv(RECV_BUF_GROUP_ID))
-                    {
-                        Diagnostics.RecvDiagnostics.OnMultishotRearmSqFull();
-                        _recvRetryState.AddRecvRetry(connectionId);
-                        ReportRecvRetryDepth();
-                    }
-                    return true;
-                }
-            }
-            return false;
+        }
+        else
+        {
+            outcome = conn.OnReceived(result);
         }
 
-        // ── Single-shot recv (fallback) ──
-        var outcome = conn.OnRecvComplete(result);
-
-        if (result <= 0)
+        switch (outcome)
         {
-            if (result == 0) Diagnostics.RecvDiagnostics.OnRecvCleanClose();
-            else if (result == -EPIPE) Diagnostics.RecvDiagnostics.OnRecvEpipe();
-            else if (result == -ECONNRESET) Diagnostics.RecvDiagnostics.OnRecvEconnreset();
-            else Diagnostics.RecvDiagnostics.OnRecvOtherError();
-            BeginCloseConnection(connectionId, conn);
-            return false;
+            case IoUringConnection.RecvOutcome.Continue:
+                ArmReceive(conn);
+                break;
+            case IoUringConnection.RecvOutcome.Deferred:
+                Diagnostics.RecvDiagnostics.OnAsyncFlushPending();
+                if (more)
+                    CancelReceive(conn);
+                break;
+            case IoUringConnection.RecvOutcome.Ended:
+                OnReceiveEnded(conn);
+                break;
+            case IoUringConnection.RecvOutcome.Shutdown:
+                ApplyShutdown(conn);
+                break;
         }
+    }
 
-        if (outcome == IoUringConnection.RecvOutcome.Closed)
+    private void HandleRecvWithoutData(IoUringConnection conn, int result)
+    {
+        switch (result)
         {
-            BeginCloseConnection(connectionId, conn);
-            return false;
-        }
-
-        if (outcome == IoUringConnection.RecvOutcome.Continue)
-        {
-            if (!conn.SubmitRecv())
-            {
-                Diagnostics.RecvDiagnostics.OnSingleshotRearmSqFull();
-                _recvRetryState.AddRecvRetry(connectionId);
+            // The buffer pool was empty when this socket became readable, which terminated its multishot receive.
+            // Retried by progress once the CQ drains and buffers are recycled.
+            case -IoUringConstants.ENOBUFS when !conn.ReceiveEnded:
+                Diagnostics.RecvDiagnostics.OnRecvEnobufs();
+                _recvRetryState.AddRecvRetry(conn.NumericConnectionId);
+                OnBufferExhausted();
                 ReportRecvRetryDepth();
-            }
-            return true;
+                return;
+            case -IoUringConstants.ENOBUFS or -IoUringConstants.ECANCELED or -IoUringConstants.EINTR or -IoUringConstants.EAGAIN:
+                ArmReceive(conn);
+                TryFinalize(conn);
+                return;
+            case 0:
+                Diagnostics.RecvDiagnostics.OnRecvCleanClose();
+                conn.OnReceiveEof();
+                break;
+            case -IoUringConstants.EPIPE or -IoUringConstants.ECONNRESET:
+                if (result == -IoUringConstants.EPIPE)
+                    Diagnostics.RecvDiagnostics.OnRecvEpipe();
+                else
+                    Diagnostics.RecvDiagnostics.OnRecvEconnreset();
+                conn.EndReceive(IoUringConnection.ToException(-result));
+                break;
+            case < 0:
+                Diagnostics.RecvDiagnostics.OnRecvOtherError();
+                conn.EndReceive(IoUringConnection.ToException(-result));
+                break;
+            default:
+                // Data without a buffer: the bytes are lost, so the stream is broken.
+                _logger.LogError("Connection {ConnectionId} received data without a valid buffer.", conn.ConnectionId);
+                ShutDown(conn, new ConnectionAbortedException("Received data without a valid buffer."));
+                return;
         }
-        return false;
-    }
 
-    private void HandleCancel(long connectionId)
-    {
-        var conn = GetConnection(connectionId);
-        if (conn == null)
-            return;
-
-        conn.RecvCancelPending = false;
-        if (!conn.HasRecvInFlight &&
-            !conn.RecvRearmPending &&
-            !conn.IsClosing &&
-            conn.UsingBufferRing &&
-            _bufferRing != null)
-        {
-            if (!conn.SubmitBufferRingRecv(RECV_BUF_GROUP_ID))
-                _recvRetryState.AddRecvRetry(connectionId);
-        }
-        if (conn.IsClosing)
-            TryFinalizeClose(connectionId, conn);
-    }
-
-    private static void _inputPipeComplete(IoUringConnection conn)
-    {
-        // Signal the pipe that no more data will arrive.
-        try { conn.CompleteInputWriter(); } catch { }
-    }
-
-    private void HandleSend(long connectionId, int result, uint cqeFlags)
-    {
-        if (_closingConnections.TryGetValue(connectionId, out var closingConn))
-        {
-            closingConn.CompleteSend(result, cqeFlags);
-            TryFinalizeClose(connectionId, closingConn);
-            return;
-        }
-        var conn = GetConnection(connectionId);
-        if (conn != null)
-            conn.CompleteSend(result, cqeFlags);
+        // A deferred EOF has not ended receiving; the paused flush brings it back here.
+        if (conn.ReceiveEnded)
+            OnReceiveEnded(conn);
+        else
+            TryFinalize(conn);
     }
 
     /// <summary>
-    /// Begins closing a connection: marks it as closing, moves it to the closing set,
-    /// and waits for in-flight ops to drain before issuing CLOSE.
+    /// Reclaims a connection once receiving and sending have ended and the kernel has completed every request on it. Until
+    /// then it stays in its slot, so completions find it and the slot cannot be reused.
     /// </summary>
-    private void BeginCloseConnection(long connectionId, IoUringConnection conn)
+    private void TryFinalize(IoUringConnection conn)
     {
-        conn.BeginGracefulClose();
-        // Round-7: do NOT release the slot here. Keep the connection parked in
-        // _connectionSlots[slot] until in-flight CQEs drain (TryFinalizeClose).
-        // Otherwise an immediate new accept could reuse the slot and route the
-        // closing conn's residual recv/send completions to the new conn's lookup,
-        // leaking HasRecvInFlight=true forever on the closing conn.
-        _recvRetryState.OnConnectionClosing(connectionId);
-        _closingConnections[connectionId] = conn;
-
-        TryFinalizeClose(connectionId, conn);
-    }
-
-    /// <summary>
-    /// If no in-flight ops remain for the connection, submits a CLOSE SQE.
-    /// </summary>
-    private unsafe void TryFinalizeClose(long connectionId, IoUringConnection conn)
-    {
-        if (!conn.SendLoopCompleted ||
+        if (!conn.ReceiveEnded ||
+            !conn.SendLoopCompleted ||
+            conn.HasRecvInFlight ||
             conn.HasSendInFlight ||
-            conn.RecvCancelPending)
+            conn.RecvCancelPending ||
+            _connectionSlots[conn.NumericConnectionId] != conn)
+        {
             return;
+        }
 
-        var finalizationAdapter = new ProductionCloseFinalizationAdapter(this, conn);
-        ListenerCloseFinalization.Run(connectionId, conn.HasRecvInFlight, ref finalizationAdapter);
-        // Kestrel will call DisposeAsync when it finishes the HTTP pipeline.
+        try
+        {
+            conn.CloseSocketFd();
+        }
+        catch (Exception ex)
+        {
+            RunDisposeCleanupStep("close failure log", () => _logger.LogWarning(
+                ex, "Closing the socket of connection {ConnectionId} failed; continuing.", conn.ConnectionId));
+        }
+        finally
+        {
+            RemoveConnection(conn.NumericConnectionId);
+            // The socket is closed and the slot released: DisposeAsync on this connection may complete.
+            conn.MarkFinalized();
+        }
     }
 
     public async ValueTask<ConnectionContext?> AcceptAsync(CancellationToken cancellationToken = default)
@@ -2063,12 +2012,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                 WakeIoLoop();
             return connection;
         }
-        catch (OperationCanceledException)
-        {
-            return null;
-        }
         catch (ChannelClosedException)
         {
+            // The listener stopped. The caller cancelling its own accept is not that: it throws, as SocketTransport does.
             return null;
         }
     }
@@ -2107,14 +2053,25 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         }
     }
 
-    public async ValueTask DisposeAsync()
+    /// <summary>Disposes the listener. Every caller waits for the same disposal.</summary>
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
-            return;
+        lock (_disposeLock)
+            return new ValueTask(_disposeTask ??= DisposeCoreAsync());
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        // The lock is only held for the synchronous part of the first call: get out of it before doing anything.
+        await Task.Yield();
 
         // Every wait below is bounded: an accept shutdown or a drain that cannot finish must not hang the host.
         using (var unbindTimeout = new CancellationTokenSource(ShutdownStepTimeout))
             await UnbindAsync(unbindTimeout.Token).ConfigureAwait(false);
+
+        // Nobody will accept these any more. Taking them out of the channel is what makes them ours.
+        while (_acceptChannel.Reader.TryRead(out var undelivered))
+            ((IoUringConnection)undelivered).Discard("The listener was disposed before the connection was accepted.");
 
         bool loopStopped;
         if (_ioLoopStarted)
@@ -2180,15 +2137,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             return;
         }
 
-        var connections = new HashSet<IoUringConnection>();
-        foreach (var conn in _connectionSlots)
-        {
-            if (conn != null)
-                connections.Add(conn);
-        }
-        foreach (var conn in _closingConnections.Values)
-            connections.Add(conn);
-
+        List<IoUringConnection> connections = LiveConnections();
         if (Teardown != TeardownOutcome.Quiesced)
         {
             Quarantine(connections);
@@ -2212,7 +2161,6 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             static conn => conn.ForceCleanupAfterRingClosed());
 
         Array.Clear(_connectionSlots);
-        _closingConnections.Clear();
         // Connections still counted were never released through the normal close path (only reachable here when no
         // IO loop ever ran; a loop returns its residue when it ends).
         ReleaseResidualAccounting();
@@ -2269,9 +2217,9 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             "still use are quarantined for the rest of the process.",
             EndPoint);
 
-        // Array element reads are safe while the owner runs; MarkFinalized only completes a task.
+        // Array element reads are safe while the owner runs, and this only wakes the application's own waits.
         foreach (var conn in _connectionSlots)
-            conn?.MarkFinalized();
+            conn?.AbandonWhileLoopIsWedged();
 
         // The loop cannot serve anyone: stop the kernel from accepting (a multishot accept keeps taking connections)
         // and refuse new clients. Shutdown goes through the socket's reference-counted handle, so it is safe beside
@@ -2291,7 +2239,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
     /// ring, its mappings, the provided buffers and every connection's receive buffer and send pins, in
     /// <see cref="IoUringQuarantine"/> for the rest of the process.
     /// </summary>
-    private void Quarantine(HashSet<IoUringConnection> connections)
+    private void Quarantine(List<IoUringConnection> connections)
     {
         long outstanding = _ring.OutstandingOperations;
         IoUringQuarantine.Add(this, connections.Count, outstanding);
@@ -2303,15 +2251,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             outstanding,
             connections.Count);
 
-        // Nothing else consumes the queue now: close sockets accepted by completions already posted.
-        RunDisposeCleanupStep("quarantine completion snapshot drain", () =>
-        {
-            var result = ListenerStoppedCompletionDrain.Drain(_ring);
-            if (result.Failure is not null)
-                throw result.Failure;
-        });
-
-        // Finalize first: closing a socket cancels ConnectionClosed, whose callbacks run inline.
+        // Normally done by the loop when it ended; covers a ring whose loop never ran.
         ListenerDisposeCleanup.RunIsolatedPerItem(
             connections,
             "connection abandon",
@@ -2358,43 +2298,5 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         {
             _logger.LogWarning(ex, "DisposeAsync cleanup step '{StepName}' failed; continuing cleanup.", stepName);
         }
-    }
-
-    private readonly struct ProductionCloseFinalizationAdapter(
-        IoUringConnectionListener listener,
-        IoUringConnection connection)
-        : ListenerCloseFinalization.IFinalizationAdapter<ProductionCloseFinalizationAdapter>
-    {
-        private readonly IoUringConnectionListener _listener = listener;
-        private readonly IoUringConnection _connection = connection;
-
-        public static void ShutdownSocket(ref ProductionCloseFinalizationAdapter self) =>
-            self._connection.ShutdownSocket();
-
-        public static void RemoveClosingConnection(
-            ref ProductionCloseFinalizationAdapter self,
-            long connectionId) =>
-            self._listener._closingConnections.Remove(connectionId);
-
-        public static void CloseSocketFd(ref ProductionCloseFinalizationAdapter self) =>
-            self._connection.CloseSocketFd();
-
-        public static void ReleaseConnection(
-            ref ProductionCloseFinalizationAdapter self,
-            long connectionId)
-        {
-            self._listener.RemoveConnection(connectionId);
-            // The socket is closed and the slot released: Kestrel's DisposeAsync on this connection may complete.
-            self._connection.MarkFinalized();
-        }
-
-        public static void LogCloseFinalizationFailure(
-            ref ProductionCloseFinalizationAdapter self,
-            long connectionId,
-            Exception exception) =>
-            self._listener._logger.LogWarning(
-                exception,
-                "Final close cleanup for connection {ConnectionId} failed; continuing teardown.",
-                connectionId);
     }
 }

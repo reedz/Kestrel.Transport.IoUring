@@ -23,7 +23,6 @@ internal static class ConnectionSocketClose
     }
 
     internal static void Run<TCloseAdapter>(
-        CancellationTokenSource connectionCts,
         int fileIndex,
         int socketFd,
         ref int socketClosed,
@@ -34,15 +33,6 @@ internal static class ConnectionSocketClose
             return;
 
         List<Exception>? failures = null;
-
-        try
-        {
-            connectionCts.Cancel(throwOnFirstException: false);
-        }
-        catch (AggregateException ex)
-        {
-            CaptureFailure(ref failures, ex);
-        }
 
         // Until the unregister succeeds, the ring's fixed-file table holds its own reference to the socket.
         bool fileStillRegistered = fileIndex >= 0;

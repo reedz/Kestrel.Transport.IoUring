@@ -1,7 +1,8 @@
 using System.Buffers;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO.Pipelines;
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,16 +10,39 @@ using System.Threading.Tasks.Sources;
 using Kestrel.Transport.IoUring.Diagnostics;
 using Kestrel.Transport.IoUring.Native;
 using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Logging;
 
 namespace Kestrel.Transport.IoUring.Transport;
 
-
-
-internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<int>
+/// <summary>
+/// One accepted connection. docs/LIFECYCLE.md is the contract: who owns each pipe end, how receiving and sending end, and
+/// what a shutdown does. Members are for the ring's owner (the IO loop thread) unless they say otherwise.
+/// </summary>
+internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<int>,
+    IConnectionIdFeature,
+    IConnectionTransportFeature,
+    IConnectionItemsFeature,
+    IMemoryPoolFeature,
+    IConnectionLifetimeFeature,
+    IConnectionEndPointFeature,
+    IConnectionSocketFeature
 {
-    internal enum RecvOutcome { Continue, Deferred, Closed }
+    internal enum RecvOutcome
+    {
+        /// <summary>The data is in the pipe; keep receiving.</summary>
+        Continue,
+
+        /// <summary>The pipe is paused; receiving resumes when its flush completes.</summary>
+        Deferred,
+
+        /// <summary>Receiving has ended: the input writer is completed.</summary>
+        Ended,
+
+        /// <summary>A shutdown was recorded; the listener applies it.</summary>
+        Shutdown,
+    }
 
     private const ulong OpTypeMask = 0xFF;
     private const ulong GenerationMask = 0xFFFF;
@@ -35,146 +59,61 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
          (ushort)((userData >> GenerationShift) & GenerationMask),
          (OpType)(userData & OpTypeMask));
 
+    private sealed record ShutdownInfo(Exception Reason, bool Reset);
+
     private readonly long _connectionId;
     private readonly int _socketFd;
     private readonly int _fileIndex; // registered file index, or -1
     private readonly Ring _ring;
     private readonly ILogger _logger;
     private readonly int _receiveBufferSize;
-    private readonly CancellationTokenSource _connectionCts = new();
-    // Public ConnectionClosed. Separate from _connectionCts (which the send loop watches) so that the receive
-    // side ending (EOF/RST) can notify the application, as SocketTransport does, without cutting off a
-    // response that is still being sent to a client that half-closed.
-    private readonly CancellationTokenSource _connectionClosedCts = new();
-    private int _receiveClosedSignaled;
+    private readonly MemoryPool<byte>? _memoryPool;
+    private readonly ReceiveBudget _receiveBudget;
+    private readonly bool _finOnError;
     private readonly Pipe _inputPipe;
     private readonly Pipe _outputPipe;
-    private int _disposed;
-    private readonly TaskCompletionSource _finalized = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // The pair the application was given: middleware may replace Transport, DisposeAsync completes these.
+    private readonly DuplexPipe _originalTransport;
 
     /// <summary>
     /// Generation of this slot's occupant: incremented each time the slot is reused. It is 64-bit and never wraps,
-    /// so the listener's control queues (close, receive resubmit, send retry, cancel retry) use it to reject a
+    /// so the listener's control queues (shutdown, receive resubmit, send retry, cancel retry) use it to reject a
     /// request left over from an earlier occupant. Only its low 16 bits fit in a completion's user_data
     /// (<see cref="WireGeneration"/>); that is safe because a slot is reused only after every request of the
-    /// previous occupant has completed (TryFinalizeClose), so no completion can arrive for a stale occupant.
+    /// previous occupant has completed, so no completion can arrive for a stale occupant.
     /// </summary>
     internal long Generation { get; set; }
 
     private ushort WireGeneration => (ushort)Generation;
 
-    // Callback to request a RECV resubmission from the IO loop after async flush completes.
     private Action<long, long>? _requestRecvResubmit;
     private Action<long, long>? _requestSendRetry;
-    private Action<long, long, ConnectionAbortedException?>? _requestClose;
-    private TaskCompletionSource? _sendRetryCompletion;
-    private int _closeRequested;
-    private int _abortRequested;
-    private int _socketClosed;
-    private int _transportAborted;
-    private int _socketShutdown;
-
-    // Zero-alloc send completion: connection itself is the IValueTaskSource.
-    // Send loop awaits this; IO loop sets result on CQE → send loop resumes inline.
-    private ManualResetValueTaskSourceCore<int> _sendTcs;
-
-    // IValueTaskSource<int> implementation — used by send loop to await send CQE.
-    int IValueTaskSource<int>.GetResult(short token)
-    {
-        try
-        {
-            return _sendTcs.GetResult(token);
-        }
-        finally
-        {
-            Volatile.Write(ref _sendAwaiting, 0);
-        }
-    }
-    ValueTaskSourceStatus IValueTaskSource<int>.GetStatus(short token) => _sendTcs.GetStatus(token);
-    void IValueTaskSource<int>.OnCompleted(Action<object?> c, object? s, short t, ValueTaskSourceOnCompletedFlags f) =>
-        _sendTcs.OnCompleted(c, s, t, f);
-
-    private ValueTask<int> AwaitSendCompletion()
-    {
-        _sendTcs.Reset();
-        Volatile.Write(ref _sendAwaiting, 1);
-        return new ValueTask<int>(this, _sendTcs.Version);
-    }
-
-    private int _sendAwaiting;
+    private Action<long, long>? _requestShutdown;
+    private Action<IoUringConnection>? _sendLoopEnded;
 
     public override string ConnectionId { get; set; }
-    public override IFeatureCollection Features { get; } = new FeatureCollection();
-    public override IDictionary<object, object?> Items { get; set; } = new Dictionary<object, object?>();
+    public override IFeatureCollection Features { get; }
+    public override IDictionary<object, object?> Items
+    {
+        get => _items ??= new Dictionary<object, object?>();
+        set => _items = value;
+    }
+    private IDictionary<object, object?>? _items;
     public override IDuplexPipe Transport { get; set; }
+    public override CancellationToken ConnectionClosed { get; set; }
 
     public int SocketFd => _socketFd;
     public long NumericConnectionId => _connectionId;
 
-    /// <summary>Tracks whether a RECV SQE is currently in-flight for this connection.</summary>
-    internal bool HasRecvInFlight { get; set; }
+    /// <summary>Input pipe pause threshold (SocketTransportOptions.MaxReadBufferSize; 0 = unlimited).</summary>
+    internal long InputPauseThreshold { get; }
 
-    /// <summary>
-    /// Monotonically tracks successful receive arms so cancel retries can target
-    /// the same live receive and diagnostics can detect stale retry origins.
-    /// </summary>
-    internal ulong RecvEpoch { get; private set; }
+    /// <summary>Output pipe pause threshold (SocketTransportOptions.MaxWriteBufferSize; 0 = unlimited).</summary>
+    internal long OutputPauseThreshold { get; }
 
-    /// <summary>Tracks whether a SEND SQE is currently in-flight for this connection.</summary>
-    internal bool HasSendInFlight { get; set; }
-
-    /// <summary>Set when the connection is shutting down (recv returned ≤0 or abort called).</summary>
-    internal bool IsClosing { get; set; }
-
-    /// <summary>True when receive buffers are selected from the provided buffer ring.</summary>
-    internal bool UsingBufferRing { get; }
-
-    /// <summary>True when an async flush is pending and will trigger a recv rearm on completion.</summary>
-    internal bool RecvRearmPending { get; set; }
-
-    /// <summary>
-    /// True when the peer's EOF arrived while earlier data was still queued behind input-pipe backpressure.
-    /// The input is completed (and closure signalled) only after that data has been delivered.
-    /// </summary>
-    internal bool ReceiveEofPending { get; private set; }
-
-    /// <summary>
-    /// Records a receive EOF that must wait for already-received data to reach the application.
-    /// Returns false when nothing is queued and the EOF can complete immediately.
-    /// </summary>
-    internal bool TryDeferReceiveEof()
-    {
-        if (!RecvRearmPending)
-            return false;
-
-        ReceiveEofPending = true;
-        return true;
-    }
-    internal bool RecvCancelPending { get; set; }
-    private Queue<byte[]>? _pendingRecvData;
-    private int _pendingRecvBytes;
-
-    // Upper bound for receive data queued while the application's input pipe is paused. The multishot receive is
-    // cancelled when the pipe pauses, but completions already posted keep arriving until the cancel takes
-    // effect: up to a full completion queue of buffers, plus whatever the peer's socket buffer holds (a few MiB
-    // on loopback). That data was already received and cannot be dropped, so this is a runaway guard, not the
-    // backpressure mechanism: once the cancel lands, TCP flow control throttles the peer.
-    private const int MinPendingRecvLimitBytes = 8 * 1024 * 1024;
     private static long s_connectionOrdinal;
-    private readonly int _maxPendingRecvBytes;
 
-    // Widened so a cap near int.MaxValue (huge ring x huge buffers) still rejects instead of wrapping negative.
-    internal static bool ExceedsPendingRecvLimit(int pendingBytes, int incomingBytes, int limitBytes) =>
-        (long)pendingBytes + incomingBytes > limitBytes;
-
-    /// <summary>True after the output-pipe send loop has stopped and cannot submit more sends.</summary>
-    internal bool SendLoopCompleted { get; private set; } = true;
-
-    // Pre-pinned recv buffer for the SINGLE-SHOT path. Null when the connection was
-    // constructed for the buffer-ring (multishot) path — in that case the kernel
-    // selects buffers from the provided buffer ring and we never copy via this array.
-    // S1: skipping this 4 KB POH allocation when buffer ring is active saves
-    // ~ReceiveBufferSize × MaxConnections × ThreadCount of pinned heap.
+    // Receive buffer of the single-shot path. Null with the provided-buffer ring, where the kernel picks a buffer.
     private readonly byte[]? _pinnedRecvBuf;
     private readonly unsafe byte* _pinnedRecvPtr;
 
@@ -187,12 +126,14 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         EndPoint? localEndPoint,
         int receiveBufferSize,
         IoUringPipeScheduler transportScheduler,
-        bool unsafeInlineScheduling,
+        PipeScheduler applicationScheduler,
         ILogger logger,
         bool useBufferRing = false,
         long? maxReadBufferSize = 1024 * 1024,
         long? maxWriteBufferSize = 64 * 1024,
-        System.Buffers.MemoryPool<byte>? memoryPool = null)
+        MemoryPool<byte>? memoryPool = null,
+        ReceiveBudget? receiveBudget = null,
+        bool finOnError = false)
     {
         _connectionId = connectionId;
         _socketFd = socketFd;
@@ -200,6 +141,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         _ring = ring;
         _logger = logger;
         _receiveBufferSize = receiveBufferSize;
+        _memoryPool = memoryPool;
+        _receiveBudget = receiveBudget ?? ReceiveBudget.Shared;
+        _finOnError = finOnError;
         _maxPendingRecvBytes = (int)Math.Min(
             int.MaxValue,
             Math.Max(MinPendingRecvLimitBytes, (long)ring.CqEntries * receiveBufferSize));
@@ -209,98 +153,186 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         ConnectionId = "iouring:" + Interlocked.Increment(ref s_connectionOrdinal).ToString("x");
         RemoteEndPoint = remoteEndPoint;
         LocalEndPoint = localEndPoint;
+        ConnectionClosed = _connectionClosedCts.Token;
 
-        // Pre-pin recv buffer to avoid Pin()/Dispose() on every recv. Skip when the
-        // listener will use multishot+buffer-ring for this connection (S1).
         if (!useBufferRing)
         {
             _pinnedRecvBuf = GC.AllocateArray<byte>(receiveBufferSize, pinned: true);
             unsafe { fixed (byte* p = _pinnedRecvBuf) _pinnedRecvPtr = p; }
         }
-        else
-        {
-            _pinnedRecvBuf = null;
-            unsafe { _pinnedRecvPtr = null; }
-        }
-
-        // When UnsafeInlineScheduling is true, Kestrel HTTP processing runs inline on
-        // the IO thread (Seastar model). When false, it runs on the ThreadPool (safer).
-        var appReadScheduler = unsafeInlineScheduling
-            ? PipeScheduler.Inline
-            : PipeScheduler.ThreadPool;
 
         // Like SocketTransport: MaxReadBufferSize / MaxWriteBufferSize pause the writer, resume at half,
         // and null (or 0) means no limit.
         InputPauseThreshold = maxReadBufferSize ?? 0;
         OutputPauseThreshold = maxWriteBufferSize ?? 0;
-        // The listener's pool (null: the pipe default). Like the socket transport, both pipes use pinned 4 KiB blocks
-        // that are recycled, so sends need no per-segment GCHandle.
-        var inputOptions = new PipeOptions(
+        _inputPipe = new Pipe(new PipeOptions(
             pool: memoryPool,
             writerScheduler: transportScheduler,
-            readerScheduler: appReadScheduler,
+            readerScheduler: applicationScheduler,
             pauseWriterThreshold: InputPauseThreshold,
             resumeWriterThreshold: InputPauseThreshold / 2,
-            useSynchronizationContext: false);
-        var outputOptions = new PipeOptions(
+            useSynchronizationContext: false));
+        _outputPipe = new Pipe(new PipeOptions(
             pool: memoryPool,
             writerScheduler: PipeScheduler.ThreadPool,
             readerScheduler: transportScheduler,
             pauseWriterThreshold: OutputPauseThreshold,
             resumeWriterThreshold: OutputPauseThreshold / 2,
-            useSynchronizationContext: false);
-        _inputPipe = new Pipe(inputOptions);
-        _outputPipe = new Pipe(outputOptions);
+            useSynchronizationContext: false));
+        Transport = _originalTransport = new DuplexPipe(_inputPipe.Reader, _outputPipe.Writer);
 
-        Transport = new DuplexPipe(_inputPipe.Reader, _outputPipe.Writer);
-        Application = new DuplexPipe(_outputPipe.Reader, _inputPipe.Writer);
-
-        // Abort and final close cancel _connectionCts; the application-visible token follows it.
-        _connectionCts.Token.UnsafeRegister(
-            static state => ((IoUringConnection)state!)._connectionClosedCts.Cancel(),
-            this);
+        var features = new FeatureCollection(initialCapacity: 16);
+        features.Set<IConnectionIdFeature>(this);
+        features.Set<IConnectionTransportFeature>(this);
+        features.Set<IConnectionItemsFeature>(this);
+        features.Set<IMemoryPoolFeature>(this);
+        features.Set<IConnectionLifetimeFeature>(this);
+        features.Set<IConnectionEndPointFeature>(this);
+        features.Set<IConnectionSocketFeature>(this);
+        Features = features;
     }
 
-    public IDuplexPipe Application { get; }
+    MemoryPool<byte> IMemoryPoolFeature.MemoryPool => _memoryPool ?? MemoryPool<byte>.Shared;
 
-    /// <summary>Input pipe pause threshold (SocketTransportOptions.MaxReadBufferSize; 0 = unlimited).</summary>
-    internal long InputPauseThreshold { get; }
+    void IConnectionLifetimeFeature.Abort() => Abort(new ConnectionAbortedException(
+        "The connection was aborted by the application via IConnectionLifetimeFeature.Abort()."));
 
-    /// <summary>Output pipe pause threshold (SocketTransportOptions.MaxWriteBufferSize; 0 = unlimited).</summary>
-    internal long OutputPauseThreshold { get; }
+    public void InitializeIoCallbacks(
+        Action<long, long> requestRecvResubmit,
+        Action<long, long> requestSendRetry,
+        Action<long, long> requestShutdown,
+        Action<IoUringConnection> sendLoopEnded)
+    {
+        _requestRecvResubmit = requestRecvResubmit;
+        _requestSendRetry = requestSendRetry;
+        _requestShutdown = requestShutdown;
+        _sendLoopEnded = sendLoopEnded;
+    }
 
-    public override CancellationToken ConnectionClosed => _connectionClosedCts.Token;
+    // ── Shutdown ──
+
+    // Written once, by whichever thread shuts the connection down first; everyone else only reads it.
+    private ShutdownInfo? _shutdown;
+
+    /// <summary>The owner has applied the shutdown: no more sends, and the wire action has happened.</summary>
+    internal bool ShutdownApplied { get; private set; }
 
     /// <summary>
-    /// Notifies the application that the connection is closed because the receive side ended (EOF or a
-    /// terminal error such as a peer reset). Kestrel uses this to abort an in-flight request. Callbacks are
-    /// application code, so they run on the thread pool rather than on the IO loop.
+    /// Records why the connection ends; the first reason wins. Any thread. Null is a graceful end (FIN), a reason resets the
+    /// peer unless FinOnError is set. The owner must then apply it (<see cref="ApplyShutdown"/>).
     /// </summary>
-    internal void SignalReceiveClosed()
+    internal void RecordShutdown(Exception? reason)
     {
-        if (Interlocked.Exchange(ref _receiveClosedSignaled, 1) != 0)
+        if (Volatile.Read(ref _shutdown) != null)
             return;
 
-        ThreadPool.UnsafeQueueUserWorkItem(
-            static connection => connection.CancelConnectionClosed(),
-            this,
-            preferLocal: false);
+        Interlocked.CompareExchange(
+            ref _shutdown,
+            new ShutdownInfo(
+                reason ?? new ConnectionAbortedException("The io_uring transport's send loop completed gracefully."),
+                Reset: reason != null && !_finOnError),
+            null);
     }
 
-    private void CancelConnectionClosed()
+    /// <summary>
+    /// Applies the recorded shutdown once: ends the TCP connection, which also completes the requests in flight, and wakes the
+    /// send loop from whatever it waits for. It does not end receiving; the caller does.
+    /// </summary>
+    internal void ApplyShutdown()
     {
-        try
+        if (ShutdownApplied)
+            return;
+
+        ShutdownApplied = true;
+        ShutdownInfo shutdown = Volatile.Read(ref _shutdown)!;
+        _logger.LogDebug("Connection {ConnectionId} sends {Kind}: {Reason}", ConnectionId, shutdown.Reset ? "RST" : "FIN", shutdown.Reason.Message);
+        if (!shutdown.Reset || !TryDisconnect())
+            ShutdownSocket();
+
+        if (SendLoopCompleted)
+            return;
+        _outputPipe.Reader.CancelPendingRead();
+        ResumeSendRetry();
+    }
+
+    /// <summary>
+    /// connect(AF_UNSPEC) resets the TCP connection at once. Closing with linger 0 would not: a request in flight, a fixed-file
+    /// slot or a duplicated descriptor keeps the socket open.
+    /// </summary>
+    private bool TryDisconnect()
+    {
+        if (Libc.Disconnect(_socketFd) == 0)
+            return true;
+
+        _logger.LogDebug("connect(fd={Fd}, AF_UNSPEC) failed with errno {Errno}", _socketFd, Marshal.GetLastPInvokeError());
+        Libc.SetLingerZero(_socketFd);
+        return false;
+    }
+
+    private void ShutdownSocket()
+    {
+        if (Libc.shutdown(_socketFd, IoUringConstants.SHUT_RDWR) < 0)
         {
-            _connectionClosedCts.Cancel();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(
-                ex,
-                "ConnectionClosed callbacks failed after the receive side of connection {Id} ended.",
-                _connectionId);
+            int errno = Marshal.GetLastPInvokeError();
+            if (errno != IoUringConstants.ENOTCONN)
+                _logger.LogDebug("shutdown(fd={Fd}) failed with errno {Errno}", _socketFd, errno);
         }
     }
+
+    /// <summary>Any thread. Returns before the owner has acted on it.</summary>
+    public override void Abort(ConnectionAbortedException abortReason)
+    {
+        RecordShutdown(abortReason);
+        _requestShutdown?.Invoke(_connectionId, Generation);
+    }
+
+    // ── Receiving ──
+
+    /// <summary>Tracks whether a RECV SQE is currently in-flight for this connection.</summary>
+    internal bool HasRecvInFlight { get; set; }
+
+    /// <summary>
+    /// Monotonically tracks successful receive arms so cancel retries can target
+    /// the same live receive and diagnostics can detect stale retry origins.
+    /// </summary>
+    internal ulong RecvEpoch { get; private set; }
+
+    /// <summary>True when receive buffers are selected from the provided buffer ring.</summary>
+    internal bool UsingBufferRing { get; }
+
+    internal bool RecvCancelPending { get; set; }
+
+    /// <summary>The input pipe is paused: its flush has not completed yet.</summary>
+    internal bool RecvRearmPending { get; private set; }
+
+    /// <summary>The peer's FIN arrived behind a paused flush; it is published after the data received before it.</summary>
+    internal bool ReceiveEofPending { get; private set; }
+
+    /// <summary>The input writer is completed; whatever still arrives is discarded.</summary>
+    internal bool ReceiveEnded { get; private set; }
+
+    /// <summary>The single condition for arming a receive.</summary>
+    internal bool CanArmReceive =>
+        !ReceiveEnded && !ShutdownApplied && !HasRecvInFlight && !RecvCancelPending && !RecvRearmPending && !ReceiveEofPending;
+
+    // Receiving ends as soon as the cancelled flush has settled.
+    private bool _receiveStopping;
+    private Exception? _receiveError;
+    private bool _inputReaderCompleted;
+    private Queue<byte[]>? _pendingRecvData;
+    private int _pendingRecvBytes;
+
+    // Upper bound for receive data queued while the application's input pipe is paused. The multishot receive is
+    // cancelled when the pipe pauses, but completions already posted keep arriving until the cancel takes
+    // effect: up to a full completion queue of buffers, plus whatever the peer's socket buffer holds (a few MiB
+    // on loopback). That data was already received and cannot be dropped, so this is a runaway guard, not the
+    // backpressure mechanism: once the cancel lands, TCP flow control throttles the peer.
+    private const int MinPendingRecvLimitBytes = 8 * 1024 * 1024;
+    private readonly int _maxPendingRecvBytes;
+
+    // Widened so a cap near int.MaxValue (huge ring x huge buffers) still rejects instead of wrapping negative.
+    internal static bool ExceedsPendingRecvLimit(int pendingBytes, int incomingBytes, int limitBytes) =>
+        (long)pendingBytes + incomingBytes > limitBytes;
 
     /// <summary>Sets the fd on an SQE, using fixed-file index if registered.</summary>
     private unsafe void SetSqeFd(IoUringSqe* sqe)
@@ -381,101 +413,391 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         return true;
     }
 
-    /// <summary>Completes the input pipe writer (called by listener on recv close).</summary>
-    internal void CompleteInputWriter()
+    /// <summary>Data of a single-shot receive.</summary>
+    internal RecvOutcome OnReceived(int length) => OnReceived(_pinnedRecvBuf.AsSpan(0, length));
+
+    /// <summary>Copies received data into the input pipe, or queues it while the pipe is paused.</summary>
+    internal RecvOutcome OnReceived(ReadOnlySpan<byte> data)
     {
-        try { _inputPipe.Writer.Complete(); } catch (InvalidOperationException) { }
-        SignalReceiveClosed();
+        if (ReceiveEnded || _receiveStopping)
+            return RecvOutcome.Ended;
+        return RecvRearmPending ? QueueBehindFlush(data) : WriteAndFlush(data);
     }
 
-    /// <summary>
-    /// Called when a multishot recv CQE completes with data in a provided buffer.
-    /// Copies data from the buffer ring into the pipe and flushes.
-    /// Returns true if flush completed synchronously (ok to continue receiving).
-    /// </summary>
-    public RecvOutcome OnRecvCompleteFromBuffer(ReadOnlySpan<byte> data)
+    private RecvOutcome QueueBehindFlush(ReadOnlySpan<byte> data)
     {
-        if (RecvRearmPending)
+        if (ExceedsPendingRecvLimit(_pendingRecvBytes, data.Length, _maxPendingRecvBytes))
         {
-            if (ExceedsPendingRecvLimit(_pendingRecvBytes, data.Length, _maxPendingRecvBytes))
-            {
-                _requestClose?.Invoke(
-                    _connectionId,
-                    Generation,
-                    new ConnectionAbortedException("Receive backpressure buffer limit exceeded."));
-                return RecvOutcome.Closed;
-            }
-
-            (_pendingRecvData ??= new Queue<byte[]>()).Enqueue(data.ToArray());
-            _pendingRecvBytes += data.Length;
-            return RecvOutcome.Deferred;
+            RecordShutdown(new ConnectionAbortedException("Receive backpressure buffer limit exceeded."));
+            return RecvOutcome.Shutdown;
+        }
+        if (!_receiveBudget.TryReserve(data.Length))
+        {
+            RecordShutdown(new ConnectionAbortedException("The process-wide budget for received data waiting for applications is exhausted."));
+            return RecvOutcome.Shutdown;
         }
 
-        return WriteAndFlushRecvData(data);
-    }
-
-    private RecvOutcome WriteAndFlushRecvData(ReadOnlySpan<byte> data)
-    {
-        ValueTask<FlushResult> flushTask;
+        byte[] copy;
         try
         {
-            var dest = _inputPipe.Writer.GetSpan(data.Length);
-            data.CopyTo(dest);
-            _inputPipe.Writer.Advance(data.Length);
-            flushTask = _inputPipe.Writer.FlushAsync();
+            copy = data.ToArray();
         }
-        catch (Exception ex)
+        catch
         {
-            _requestClose?.Invoke(
-                _connectionId,
-                Generation,
-                new ConnectionAbortedException("Receive pipe write failed.", ex));
-            return RecvOutcome.Closed;
+            _receiveBudget.Release(data.Length);
+            throw;
         }
 
-        if (flushTask.IsCompleted)
-        {
-            FlushResult flushResult;
-            try
-            {
-                flushResult = flushTask.Result;
-            }
-            catch (Exception ex)
-            {
-                _requestClose?.Invoke(
-                    _connectionId,
-                    Generation,
-                    new ConnectionAbortedException("Receive pipe flush failed.", ex));
-                return RecvOutcome.Closed;
-            }
-            if (flushResult.IsCompleted || flushResult.IsCanceled)
-            {
-                _inputPipe.Writer.Complete();
-                return RecvOutcome.Closed;
-            }
-            return RecvOutcome.Continue;
-        }
-
-        RecvRearmPending = true;
-        _ = WaitForFlushThenRequestRecv(flushTask);
+        (_pendingRecvData ??= new Queue<byte[]>()).Enqueue(copy);
+        _pendingRecvBytes += copy.Length;
         return RecvOutcome.Deferred;
     }
 
+    private RecvOutcome WriteAndFlush(ReadOnlySpan<byte> data)
+    {
+        ValueTask<FlushResult> flush;
+        try
+        {
+            // Write fills one pool block after another. Asking for a span of the whole length would bypass the pool when
+            // the receive buffer is larger than its blocks.
+            _inputPipe.Writer.Write(data);
+            flush = _inputPipe.Writer.FlushAsync();
+            if (flush.IsCompleted)
+            {
+                if (!flush.GetAwaiter().GetResult().IsCompleted)
+                    return RecvOutcome.Continue;
+                CompleteInput(null);
+                return RecvOutcome.Ended;
+            }
+        }
+        catch (Exception ex)
+        {
+            // The application completed its reader with an exception, or the pool failed. Sending may go on.
+            CompleteInput(ex);
+            return RecvOutcome.Ended;
+        }
+
+        RecvRearmPending = true;
+        _ = AwaitPausedFlushAsync(flush);
+        return RecvOutcome.Deferred;
+    }
+
+    // The pipe schedules the continuation on its writer scheduler, so all of this runs on the owner.
+    private async Task AwaitPausedFlushAsync(ValueTask<FlushResult> flush)
+    {
+        try
+        {
+            FlushResult result = await flush.ConfigureAwait(false);
+            _inputReaderCompleted = result.IsCompleted;
+        }
+        catch (Exception ex)
+        {
+            _receiveError ??= ex;
+            _receiveStopping = true;
+        }
+
+        _requestRecvResubmit?.Invoke(_connectionId, Generation);
+    }
+
+    /// <summary>The paused flush has completed: ends receiving if that was waiting for it, else delivers what queued up.</summary>
     internal RecvOutcome ResumeReceiveAfterFlush()
     {
+        if (ReceiveEnded)
+            return RecvOutcome.Ended;
+
         RecvRearmPending = false;
+        if (_receiveStopping || _inputReaderCompleted || Volatile.Read(ref _shutdown) != null)
+        {
+            CompleteInput(_receiveError);
+            return RecvOutcome.Ended;
+        }
+
         while (_pendingRecvData is { Count: > 0 })
         {
             byte[] data = _pendingRecvData.Dequeue();
             _pendingRecvBytes -= data.Length;
-            var outcome = WriteAndFlushRecvData(data);
+            _receiveBudget.Release(data.Length);
+            RecvOutcome outcome = WriteAndFlush(data);
             if (outcome != RecvOutcome.Continue)
                 return outcome;
         }
-        return RecvOutcome.Continue;
+
+        if (!ReceiveEofPending)
+            return RecvOutcome.Continue;
+        CompleteInput(null);
+        return RecvOutcome.Ended;
     }
 
-    // Send state — only accessed from the IO loop thread (via pipe scheduler).
+    /// <summary>The peer's FIN. Published now, or after the data that arrived before it.</summary>
+    internal void OnReceiveEof()
+    {
+        if (RecvRearmPending && !_receiveStopping && Volatile.Read(ref _shutdown) == null)
+            ReceiveEofPending = true;
+        else
+            EndReceive(null);
+    }
+
+    /// <summary>
+    /// Ends receiving without delivering what is still queued. A recorded shutdown reason wins over <paramref name="error"/>.
+    /// With a flush pending it ends once the cancelled flush has settled (<see cref="ResumeReceiveAfterFlush"/>).
+    /// </summary>
+    internal void EndReceive(Exception? error)
+    {
+        if (ReceiveEnded)
+            return;
+
+        DropQueuedReceives();
+        if (!RecvRearmPending)
+        {
+            CompleteInput(error);
+            return;
+        }
+
+        _receiveError ??= error;
+        if (!_receiveStopping)
+        {
+            _receiveStopping = true;
+            _inputPipe.Writer.CancelPendingFlush();
+        }
+    }
+
+    private void CompleteInput(Exception? error)
+    {
+        if (ReceiveEnded)
+            return;
+
+        ReceiveEnded = true;
+        DropQueuedReceives();
+        try
+        {
+            _inputPipe.Writer.Complete(Volatile.Read(ref _shutdown)?.Reason ?? error);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "A completion callback on the input of connection {ConnectionId} failed.", ConnectionId);
+        }
+
+        SignalConnectionClosed();
+    }
+
+    private void DropQueuedReceives()
+    {
+        if (_pendingRecvBytes == 0)
+            return;
+
+        _pendingRecvData!.Clear();
+        _receiveBudget.Release(_pendingRecvBytes);
+        _pendingRecvBytes = 0;
+    }
+
+    /// <summary>The exception a failed receive or send ends the connection with, as SocketConnection reports it.</summary>
+    internal static Exception ToException(int errno)
+    {
+        SocketError error = errno switch
+        {
+            IoUringConstants.ECONNRESET => SocketError.ConnectionReset,
+            IoUringConstants.EPIPE => SocketError.Shutdown,
+            IoUringConstants.ECONNABORTED => SocketError.ConnectionAborted,
+            IoUringConstants.ENOTCONN => SocketError.NotConnected,
+            IoUringConstants.ETIMEDOUT => SocketError.TimedOut,
+            IoUringConstants.EHOSTUNREACH => SocketError.HostUnreachable,
+            IoUringConstants.ENETUNREACH => SocketError.NetworkUnreachable,
+            IoUringConstants.ENETDOWN => SocketError.NetworkDown,
+            IoUringConstants.ECANCELED => SocketError.OperationAborted,
+            _ => SocketError.SocketError,
+        };
+        var socketException = error == SocketError.SocketError
+            ? new SocketException((int)error, $"The socket failed with errno {errno}.")
+            : new SocketException((int)error);
+        return error is SocketError.ConnectionReset or SocketError.Shutdown
+            ? new ConnectionResetException(socketException.Message, socketException)
+            : socketException;
+    }
+
+    // ── ConnectionClosed and disposal ──
+
+    private readonly CancellationTokenSource _connectionClosedCts = new();
+    private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // DisposeAsync waits for two things: the socket is reclaimed, and the ConnectionClosed callbacks have returned.
+    private int _endsOutstanding = 2;
+    private int _closedSignaled;
+    private int _finalized;
+    private int _disposed;
+
+    /// <summary>
+    /// Cancels <see cref="ConnectionClosed"/>. The callbacks are application code and may block, so they never run on the
+    /// calling thread, which is usually the ring's.
+    /// </summary>
+    private void SignalConnectionClosed()
+    {
+        if (Interlocked.Exchange(ref _closedSignaled, 1) != 0)
+            return;
+
+        ThreadPool.UnsafeQueueUserWorkItem(
+            static connection =>
+            {
+                try
+                {
+                    connection._connectionClosedCts.Cancel();
+                }
+                catch (Exception ex)
+                {
+                    connection._logger.LogError(ex, "ConnectionClosed callbacks of connection {ConnectionId} failed.", connection.ConnectionId);
+                }
+                connection.CompleteOneEnd();
+            },
+            this,
+            preferLocal: false);
+    }
+
+    /// <summary>
+    /// The transport is done with this connection: its socket is reclaimed, or the transport stopped and can make no further
+    /// progress. Lets <see cref="DisposeAsync"/> complete. Any thread.
+    /// </summary>
+    internal void MarkFinalized()
+    {
+        if (Interlocked.Exchange(ref _finalized, 1) == 0)
+            CompleteOneEnd();
+    }
+
+    private void CompleteOneEnd()
+    {
+        if (Interlocked.Decrement(ref _endsOutstanding) == 0)
+            _ended.TrySetResult();
+    }
+
+    /// <summary>True once the application has disposed the connection (its final response may still be sending).</summary>
+    internal bool ApplicationDisposed => Volatile.Read(ref _disposed) != 0;
+
+    /// <summary>
+    /// Any thread. Completes the application's pipe ends, which lets the send loop finish, then waits until the socket is
+    /// reclaimed. Must not be waited for on the ring's thread.
+    /// </summary>
+    public override ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _originalTransport.Input.Complete();
+            _originalTransport.Output.Complete();
+        }
+
+        return new ValueTask(_ended.Task);
+    }
+
+    /// <summary>Aborts and disposes a connection no application received. Any thread; waits for nothing.</summary>
+    internal void Discard(string reason)
+    {
+        Abort(new ConnectionAbortedException(reason));
+        _ = DisposeAsync();
+    }
+
+    /// <summary>
+    /// The ring is idle and its loop has stopped, but this connection never finished: completes the transport's ends on the
+    /// disposing thread, which now owns them.
+    /// </summary>
+    internal void ForceCleanupAfterRingClosed()
+    {
+        RecordShutdown(new ConnectionAbortedException("Transport is shutting down."));
+        DisposeSendPin();
+        try { _outputPipe.Reader.Complete(); } catch (Exception ex) { LogCleanupFailure(ex); }
+        CompleteInput(null);
+        MarkFinalized();
+    }
+
+    /// <summary>
+    /// The loop has stopped, but the kernel may still use this connection's memory (quarantine): wakes the application and
+    /// leaves the output pipe's blocks, the send pins and the receive buffer alone. Later IO need not finish.
+    /// </summary>
+    internal void AbandonAfterFailedTeardown()
+    {
+        RecordShutdown(new ConnectionAbortedException("Transport is shutting down."));
+        // First: the rest can run application code, which may wait for DisposeAsync.
+        MarkFinalized();
+        ThreadPool.UnsafeQueueUserWorkItem(
+            static connection =>
+            {
+                connection.CompleteInput(null);
+                try { connection._outputPipe.Writer.CancelPendingFlush(); } catch (Exception ex) { connection.LogCleanupFailure(ex); }
+            },
+            this,
+            preferLocal: false);
+    }
+
+    /// <summary>
+    /// The loop is stuck and still owns this connection: only wakes the application's current read and flush, once.
+    /// </summary>
+    internal void AbandonWhileLoopIsWedged()
+    {
+        MarkFinalized();
+        ThreadPool.UnsafeQueueUserWorkItem(
+            static connection =>
+            {
+                try { connection._inputPipe.Reader.CancelPendingRead(); } catch (Exception ex) { connection.LogCleanupFailure(ex); }
+                try { connection._outputPipe.Writer.CancelPendingFlush(); } catch (Exception ex) { connection.LogCleanupFailure(ex); }
+                connection.SignalConnectionClosed();
+            },
+            this,
+            preferLocal: false);
+    }
+
+    private void LogCleanupFailure(Exception ex) =>
+        _logger.LogWarning(ex, "Cleaning up connection {ConnectionId} failed; continuing.", ConnectionId);
+
+    // ── Socket descriptor ──
+
+    private readonly Lock _socketLock = new();
+    private Socket? _socketFeature;
+    private bool _descriptorRetired;
+    private int _socketClosed;
+
+    /// <summary>
+    /// A duplicate of the connection's descriptor for socket options and the like. It shares the TCP connection, but closing
+    /// it is harmless, and because it is its own descriptor it can never refer to another connection. Any thread.
+    /// </summary>
+    Socket IConnectionSocketFeature.Socket
+    {
+        get
+        {
+            lock (_socketLock)
+            {
+                if (_socketFeature != null)
+                    return _socketFeature;
+                ObjectDisposedException.ThrowIf(_descriptorRetired, this);
+                int duplicate = Libc.fcntl(_socketFd, IoUringConstants.F_DUPFD_CLOEXEC, 0);
+                if (duplicate < 0)
+                    throw ToException(Marshal.GetLastPInvokeError());
+                return _socketFeature = new Socket(new SafeSocketHandle(duplicate, ownsHandle: true));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Closes the descriptor once every request on it has completed. Still attempts close(2) if the fixed-file removal fails;
+    /// callers contain what it throws.
+    /// </summary>
+    internal void CloseSocketFd()
+    {
+        Socket? feature;
+        lock (_socketLock)
+        {
+            _descriptorRetired = true;
+            feature = _socketFeature;
+        }
+        if (feature != null)
+            ThreadPool.UnsafeQueueUserWorkItem(static socket => socket.Dispose(), feature, preferLocal: false);
+
+        var closeAdapter = new ConnectionSocketClose.ProductionCloseAdapter(_ring, _logger);
+        ConnectionSocketClose.Run(_fileIndex, _socketFd, ref _socketClosed, ref closeAdapter);
+    }
+
+    // ── Sending ──
+
+    /// <summary>Tracks whether a SEND SQE is currently in-flight for this connection.</summary>
+    internal bool HasSendInFlight { get; private set; }
+
+    /// <summary>True after the output-pipe send loop has stopped and cannot submit more sends.</summary>
+    internal bool SendLoopCompleted { get; private set; } = true;
+
     private MemoryHandle _sendHandle;
     private const int SmallSendBufferSize = 4096;
     private byte[]? _smallSendBuffer;
@@ -492,103 +814,158 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     // Diagnostic shadow state: timestamp + byte count of the current pin (0 when no pin held).
     private long _sendPinStartTs;
     private int _sendPinByteLen;
-    /// <summary>
-    /// Called by the IO loop when a SEND CQE completes.
-    /// </summary>
-    internal void CompleteSend(int bytesSent, uint cqeFlags)
+
+    // The send loop waits for one thing at a time, a send's completion or room in the submission queue, through one
+    // reusable source. SetResult runs the loop inline, so every step of it stays on the owner.
+    private ManualResetValueTaskSourceCore<int> _sendWait;
+    private bool _waitingForSend;
+    private bool _waitingForSqSpace;
+
+    int IValueTaskSource<int>.GetResult(short token) => _sendWait.GetResult(token);
+    ValueTaskSourceStatus IValueTaskSource<int>.GetStatus(short token) => _sendWait.GetStatus(token);
+    void IValueTaskSource<int>.OnCompleted(Action<object?> c, object? s, short t, ValueTaskSourceOnCompletedFlags f) =>
+        _sendWait.OnCompleted(c, s, t, f);
+
+    private ValueTask<int> WaitForSendCompletion()
+    {
+        _sendWait.Reset();
+        _waitingForSend = true;
+        return new ValueTask<int>(this, _sendWait.Version);
+    }
+
+    private ValueTask<int> WaitForSqSpace()
+    {
+        _sendWait.Reset();
+        _waitingForSqSpace = true;
+        _requestSendRetry?.Invoke(_connectionId, Generation);
+        return new ValueTask<int>(this, _sendWait.Version);
+    }
+
+    /// <summary>A SEND completed.</summary>
+    internal void CompleteSend(int result)
     {
         HasSendInFlight = false;
-        DisposeSendPin();
-        if (Volatile.Read(ref _sendAwaiting) != 0)
-            _sendTcs.SetResult(bytesSent);
+        try
+        {
+            DisposeSendPin();
+        }
+        catch (Exception ex)
+        {
+            LogCleanupFailure(ex);
+        }
+
+        if (_waitingForSend)
+        {
+            _waitingForSend = false;
+            _sendWait.SetResult(result);
+        }
+    }
+
+    /// <summary>Lets a send loop that waits for room in the submission queue try again.</summary>
+    internal void ResumeSendRetry()
+    {
+        if (_waitingForSqSpace)
+        {
+            _waitingForSqSpace = false;
+            _sendWait.SetResult(0);
+        }
+    }
+
+    public void StartSendLoop()
+    {
+        SendLoopCompleted = false;
+        _ = RunSendLoopAsync();
     }
 
     /// <summary>
-    /// Called on the IO loop thread when a RECV CQE completes.
-    /// Copies data from the pre-pinned buffer into the pipe.
-    /// Returns true if a new RECV should be immediately resubmitted.
+    /// Sends what the application writes, one request at a time. Every continuation runs on the owner: the pipe schedules
+    /// reads there, and completions are delivered there.
     /// </summary>
-    public RecvOutcome OnRecvComplete(int bytesRead)
+    private async Task RunSendLoopAsync()
     {
-        HasRecvInFlight = false;
-
-        if (bytesRead <= 0)
-        {
-            _inputPipe.Writer.Complete();
-            SignalReceiveClosed();
-            return RecvOutcome.Closed;
-        }
-
-        ValueTask<FlushResult> flushTask;
+        PipeReader reader = _outputPipe.Reader;
+        Exception? sendError = null;
+        Exception? unexpected = null;
         try
         {
-            var dest = _inputPipe.Writer.GetSpan(bytesRead);
-            _pinnedRecvBuf.AsSpan(0, bytesRead).CopyTo(dest);
-            _inputPipe.Writer.Advance(bytesRead);
-            flushTask = _inputPipe.Writer.FlushAsync();
+            while (true)
+            {
+                ReadResult result = await reader.ReadAsync().ConfigureAwait(false);
+                if (ShutdownApplied || result.IsCanceled)
+                    break;
+
+                ReadOnlySequence<byte> buffer = result.Buffer;
+                long sent = 0;
+                while (sent < buffer.Length)
+                {
+                    int length = PrepareSend(buffer.Slice(sent), out bool gather);
+                    while (!(gather ? TrySubmitPreparedSendMsg() : TrySubmitPreparedSend(length)))
+                    {
+                        await WaitForSqSpace().ConfigureAwait(false);
+                        if (ShutdownApplied)
+                            break;
+                    }
+                    if (ShutdownApplied && !HasSendInFlight)
+                        break;
+
+                    int count = await WaitForSendCompletion().ConfigureAwait(false);
+                    if (count > 0)
+                    {
+                        sent += count;
+                        if (count < length)
+                            SendDiagnostics.OnShortSendResubmit();
+                    }
+                    else if (count is not (-IoUringConstants.EINTR or -IoUringConstants.EAGAIN))
+                    {
+                        sendError = ToException(count == 0 ? IoUringConstants.EPIPE : -count);
+                        break;
+                    }
+
+                    // A short send's remainder must not follow a shutdown.
+                    if (ShutdownApplied)
+                        break;
+                }
+
+                if (sendError != null || ShutdownApplied)
+                    break;
+                reader.AdvanceTo(buffer.End);
+                if (result.IsCompleted)
+                    break;
+            }
         }
         catch (Exception ex)
         {
-            _requestClose?.Invoke(
-                _connectionId,
-                Generation,
-                new ConnectionAbortedException("Receive pipe write failed.", ex));
-            return RecvOutcome.Closed;
+            sendError = unexpected = ex;
+            _logger.LogError(ex, "The send loop of connection {ConnectionId} failed.", ConnectionId);
         }
-
-        if (flushTask.IsCompleted)
+        finally
         {
-            FlushResult flushResult;
-            try
+            // Nothing is in flight here: pins are only left if preparing or staging a send failed.
+            try { DisposeSendPin(); } catch (Exception ex) { LogCleanupFailure(ex); }
+            SendLoopCompleted = true;
+            RecordShutdown(sendError);
+            ApplyShutdown();
+            if (sendError is SocketException { SocketErrorCode: not SocketError.OperationAborted } &&
+                Volatile.Read(ref _shutdown)!.Reason == sendError)
             {
-                flushResult = flushTask.Result;
+                unexpected = sendError;
             }
-            catch (Exception ex)
-            {
-                _requestClose?.Invoke(
-                    _connectionId,
-                    Generation,
-                    new ConnectionAbortedException("Receive pipe flush failed.", ex));
-                return RecvOutcome.Closed;
-            }
-            if (flushResult.IsCompleted || flushResult.IsCanceled)
-            {
-                _inputPipe.Writer.Complete();
-                return RecvOutcome.Closed;
-            }
-            return RecvOutcome.Continue;
+            try { reader.Complete(unexpected); } catch (Exception ex) { LogCleanupFailure(ex); }
+            EndReceive(null);
+            _sendLoopEnded?.Invoke(this);
         }
-
-        // Flush is async (back-pressure). Don't block the IO loop — defer recv resubmission.
-        RecvRearmPending = true;
-        _ = WaitForFlushThenRequestRecv(flushTask);
-        return RecvOutcome.Deferred;
     }
 
-    private async Task WaitForFlushThenRequestRecv(ValueTask<FlushResult> flushTask)
+    /// <summary>Describes one send for as much of <paramref name="data"/> as fits. Returns its length in bytes.</summary>
+    private int PrepareSend(in ReadOnlySequence<byte> data, out bool gather)
     {
-        try
-        {
-            var result = await flushTask.ConfigureAwait(false);
-            if (result.IsCompleted || result.IsCanceled)
-            {
-                _inputPipe.Writer.Complete();
-                _requestClose?.Invoke(_connectionId, Generation, null);
-                return;
-            }
+        gather = !data.IsSingleSegment || data.First.Length > SmallSendBufferSize;
+        if (gather)
+            return PrepareGather(data);
 
-            // Request the IO loop to resubmit RECV for this connection.
-            _requestRecvResubmit?.Invoke(_connectionId, Generation);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Flush failed for connection {Id}", _connectionId);
-            _inputPipe.Writer.Complete(ex);
-            _requestClose?.Invoke(
-                _connectionId,
-                Generation,
-                new ConnectionAbortedException("Receive pipe flush failed.", ex));
-        }
+        // Typical small response (plaintext/JSON): copy into the per-connection scratch buffer.
+        PrepareSendSlice(data.First);
+        return data.First.Length;
     }
 
     /// <summary>Pins a slice for SEND and records diagnostic counters. IO-loop thread only.</summary>
@@ -674,7 +1051,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         SetSqeFd(sqe);
         sqe->AddrOrSpliceOffIn = (ulong)_gatherBlockPtr;
         sqe->Len = 1;
-        sqe->OpFlags = 0;
+        sqe->OpFlags = IoUringConstants.MSG_NOSIGNAL;
         sqe->IoPrio = 0;
         sqe->UserData = EncodeUserData(_connectionId, WireGeneration, OpType.Send);
         HasSendInFlight = true;
@@ -694,36 +1071,11 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         SetSqeFd(sqe);
         sqe->AddrOrSpliceOffIn = (ulong)_sendPtr;
         sqe->Len = (uint)length;
-        sqe->OpFlags = 0;
+        sqe->OpFlags = IoUringConstants.MSG_NOSIGNAL;
         sqe->IoPrio = 0;
         sqe->UserData = EncodeUserData(_connectionId, WireGeneration, OpType.Send);
         HasSendInFlight = true;
         return true;
-    }
-
-    private Task WaitForSendRetry()
-    {
-        var completion = new TaskCompletionSource();
-        if (Interlocked.CompareExchange(
-                ref _sendRetryCompletion,
-                completion,
-                null) != null)
-        {
-            throw new InvalidOperationException("A send retry is already pending.");
-        }
-        _requestSendRetry?.Invoke(_connectionId, Generation);
-        return completion.Task;
-    }
-
-    internal void ResumeSendRetry()
-    {
-        Interlocked.Exchange(ref _sendRetryCompletion, null)?.TrySetResult();
-    }
-
-    private void CancelSendRetry()
-    {
-        Interlocked.Exchange(ref _sendRetryCompletion, null)?
-            .TrySetCanceled(_connectionCts.Token);
     }
 
     /// <summary>Disposes the current SEND pin (if any) and records diagnostic counters.</summary>
@@ -746,268 +1098,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         _sendPinByteLen = 0;
     }
 
-    /// <summary>
-    /// Starts the send loop. Continuations run on the IO loop thread via IoUringPipeScheduler.
-    /// No drain task thread — the output pipe's readerScheduler routes continuations to the IO loop.
-    /// </summary>
-    public void InitializeIoCallbacks(
-        Action<long, long> requestRecvResubmit,
-        Action<long, long> requestSendRetry,
-        Action<long, long, ConnectionAbortedException?> requestClose)
-    {
-        _requestRecvResubmit = requestRecvResubmit;
-        _requestSendRetry = requestSendRetry;
-        _requestClose = requestClose;
-    }
-
-    public void StartSendLoop()
-    {
-        SendLoopCompleted = false;
-        _ = RunSendLoopAsync();
-    }
-
-    /// <summary>
-    /// Reads from the output pipe and submits SEND SQEs.
-    /// Continuations run on the IO loop thread via IoUringPipeScheduler.
-    /// Non-blocking: yields to IO loop after SQE submit, resumes on CQE.
-    /// </summary>
-    private async Task RunSendLoopAsync()
-    {
-        var reader = _outputPipe.Reader;
-        var ct = _connectionCts.Token;
-        try
-        {
-            while (true)
-            {
-                ReadResult result;
-                try
-                {
-                    result = await reader.ReadAsync(ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) { break; }
-
-                if (result.IsCanceled)
-                    break;
-
-                var buffer = result.Buffer;
-                if (buffer.IsEmpty)
-                {
-                    reader.AdvanceTo(buffer.End);
-                    if (result.IsCompleted)
-                        break;
-                    continue;
-                }
-
-                // Send the whole buffer, gathering many pipe segments into one SENDMSG where needed.
-                // A short send (peer window full) resubmits exactly the unsent remainder, so byte order
-                // is preserved across segments.
-                long totalConsumed = 0;
-                bool aborted = false;
-                while (totalConsumed < buffer.Length)
-                {
-                    ReadOnlySequence<byte> remaining = buffer.Slice(totalConsumed);
-                    bool gather;
-                    int requestedLen;
-                    if (remaining.IsSingleSegment && remaining.First.Length <= SmallSendBufferSize)
-                    {
-                        // Typical small response (plaintext/JSON): copy into the per-connection scratch buffer.
-                        gather = false;
-                        PrepareSendSlice(remaining.First);
-                        requestedLen = remaining.First.Length;
-                    }
-                    else
-                    {
-                        gather = true;
-                        requestedLen = PrepareGather(remaining);
-                    }
-
-                    try
-                    {
-                        while (!(gather ? TrySubmitPreparedSendMsg() : TrySubmitPreparedSend(requestedLen)))
-                            await WaitForSendRetry().ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        DisposeSendPin();
-                        throw;
-                    }
-
-                    int sent = await AwaitSendCompletion().ConfigureAwait(false);
-                    if (sent <= 0) { aborted = true; break; }
-                    if (sent < requestedLen) SendDiagnostics.OnShortSendResubmit();
-                    totalConsumed += sent;
-                }
-
-                // Tell the pipe how many bytes we consumed; examined = consumed so the
-                // pipe will return immediately if more data is buffered.
-                var consumedPos = buffer.GetPosition(totalConsumed, buffer.Start);
-                reader.AdvanceTo(consumedPos, consumedPos);
-                if (aborted) break;
-                if (result.IsCompleted && totalConsumed == buffer.Length)
-                    break;
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogError(ex, "Unhandled error in send loop for connection {Id}", _connectionId);
-        }
-        finally
-        {
-            try { reader.Complete(); } catch (InvalidOperationException) { }
-            SendLoopCompleted = true;
-            _requestClose?.Invoke(_connectionId, Generation, null);
-        }
-    }
-
-    public override void Abort(ConnectionAbortedException abortReason)
-    {
-        RequestClose(abortReason);
-    }
-
-    public override ValueTask DisposeAsync()
-    {
-        if (Interlocked.CompareExchange(ref _disposed, 1, 0) == 0)
-            RequestClose(null);
-
-        // Kestrel removes the connection from its manager only after this completes, so it must not complete
-        // before the IO loop has drained the final response and reclaimed the socket.
-        return new ValueTask(_finalized.Task);
-    }
-
-    /// <summary>True once the application has disposed the connection (its final response may still be sending).</summary>
-    internal bool ApplicationDisposed => Volatile.Read(ref _disposed) != 0;
-
-    /// <summary>
-    /// Signals that the transport has finished with this connection: its socket is reclaimed (or the transport
-    /// stopped and can make no further progress). Completes <see cref="DisposeAsync"/>.
-    /// </summary>
-    internal void MarkFinalized() => _finalized.TrySetResult();
-
-    private void RequestClose(ConnectionAbortedException? reason)
-    {
-        if (reason != null)
-        {
-            if (Interlocked.Exchange(ref _abortRequested, 1) == 0)
-                _requestClose?.Invoke(_connectionId, Generation, reason);
-            return;
-        }
-
-        if (Interlocked.Exchange(ref _closeRequested, 1) == 0)
-            _requestClose?.Invoke(_connectionId, Generation, reason);
-    }
-
-    internal void BeginGracefulClose()
-    {
-        IsClosing = true;
-    }
-
-    /// <summary>Completes application output after Kestrel disposes the connection.</summary>
-    internal void BeginApplicationDispose()
-    {
-        IsClosing = true;
-        try { _outputPipe.Writer.Complete(); } catch (InvalidOperationException) { }
-    }
-
-    /// <summary>Aborts transport IO. Must run on the owning IO loop.</summary>
-    internal void BeginTransportAbort(ConnectionAbortedException reason)
-    {
-        IsClosing = true;
-        if (Interlocked.Exchange(ref _transportAborted, 1) != 0)
-            return;
-
-        var abortAdapter = new ProductionTransportAbortAdapter(this);
-        ConnectionTransportAbort.Run(_connectionCts, reason, ref abortAdapter);
-    }
-
-    internal void ShutdownSocket()
-    {
-        if (Interlocked.Exchange(ref _socketShutdown, 1) != 0)
-            return;
-
-        if (Libc.shutdown(_socketFd, IoUringConstants.SHUT_RDWR) < 0)
-        {
-            int errno = Marshal.GetLastPInvokeError();
-            if (errno != IoUringConstants.ENOTCONN)
-                _logger.LogDebug("shutdown(fd={Fd}) failed with errno {Errno}", _socketFd, errno);
-        }
-    }
-
-    /// <summary>Closes the socket fd. Called by the listener after in-flight ops are drained.</summary>
-    /// <remarks>
-    /// This requests <c>ConnectionClosed</c> cancellation and still attempts fixed-file unregister plus
-    /// <c>close(2)</c> reclamation before surfacing callback or cleanup/logging failures.
-    /// Callers must contain those post-reclamation failures; <c>ListenerCloseFinalization.Run</c> and
-    /// <see cref="IoUringConnectionListener.DisposeAsync"/> are the finalization and dispose containment layers.
-    /// </remarks>
-    internal void CloseSocketFd()
-    {
-        var closeAdapter = new ConnectionSocketClose.ProductionCloseAdapter(_ring, _logger);
-        ConnectionSocketClose.Run(_connectionCts, _fileIndex, _socketFd, ref _socketClosed, ref closeAdapter);
-    }
-
-    /// <summary>Releases managed transport resources after the ring has stopped and closed.</summary>
-    internal void ForceCleanupAfterRingClosed()
-    {
-        DisposeSendPin();
-        try { _inputPipe.Reader.Complete(); } catch (InvalidOperationException) { }
-        try { _inputPipe.Writer.Complete(); } catch (InvalidOperationException) { }
-        try { _outputPipe.Reader.Complete(); } catch (InvalidOperationException) { }
-        _pendingRecvData?.Clear();
-        _pendingRecvBytes = 0;
-        MarkFinalized();
-    }
-
-    /// <summary>
-    /// Ends the application-facing side of a connection whose ring was quarantined (the IO loop has stopped). The
-    /// output pipe (whose segments a send may still reference), the send pins and the receive buffer are left
-    /// alone. Finalization is signalled first and the input is completed on the thread pool: with inline scheduling,
-    /// completing it here would run application continuations on the disposing thread, and one waiting for this
-    /// connection's DisposeAsync would deadlock.
-    /// </summary>
-    internal void AbandonAfterFailedTeardown()
-    {
-        MarkFinalized();
-        ThreadPool.UnsafeQueueUserWorkItem(
-            static connection =>
-            {
-                try { connection._inputPipe.Writer.Complete(); } catch (InvalidOperationException) { }
-                connection.CancelConnectionClosed();
-            },
-            this,
-            preferLocal: false);
-    }
-
     private sealed class DuplexPipe(PipeReader reader, PipeWriter writer) : IDuplexPipe
     {
         public PipeReader Input { get; } = reader;
         public PipeWriter Output { get; } = writer;
-    }
-
-    private readonly struct ProductionTransportAbortAdapter(IoUringConnection connection)
-        : ConnectionTransportAbort.IAbortAdapter<ProductionTransportAbortAdapter>
-    {
-        private readonly IoUringConnection _connection = connection;
-
-        public static void CancelSendRetry(ref ProductionTransportAbortAdapter self) =>
-            self._connection.CancelSendRetry();
-
-        public static void CompleteInput(
-            ref ProductionTransportAbortAdapter self,
-            ConnectionAbortedException reason) =>
-            self._connection._inputPipe.Writer.Complete(reason);
-
-        public static void CancelOutputPendingRead(ref ProductionTransportAbortAdapter self) =>
-            self._connection._outputPipe.Reader.CancelPendingRead();
-
-        public static void ShutdownSocket(ref ProductionTransportAbortAdapter self) =>
-            self._connection.ShutdownSocket();
-
-        public static void LogConnectionClosedCallbackFailure(
-            ref ProductionTransportAbortAdapter self,
-            Exception exception) =>
-            self._connection._logger.LogWarning(
-                exception,
-                "ConnectionClosed callbacks failed during transport abort for connection {Id}; continuing cleanup.",
-                self._connection._connectionId);
     }
 }

@@ -1,3 +1,4 @@
+using System.IO.Pipelines;
 using FluentAssertions;
 using Kestrel.Transport.IoUring.Transport;
 using Microsoft.AspNetCore.Connections;
@@ -18,9 +19,9 @@ public class ReceiveBackpressureTests
 
     private static IoUringConnection CreateConnection(
         Ring ring,
-        List<ConnectionAbortedException?> closeRequests,
         Action<long, long>? requestRecvResubmit = null,
-        IoUringPipeScheduler? scheduler = null)
+        IoUringPipeScheduler? scheduler = null,
+        ReceiveBudget? budget = null)
     {
         var connection = new IoUringConnection(
             connectionId: 0,
@@ -31,23 +32,25 @@ public class ReceiveBackpressureTests
             localEndPoint: null,
             receiveBufferSize: ReceiveBufferSize,
             transportScheduler: scheduler ?? new IoUringPipeScheduler(static () => { }),
-            unsafeInlineScheduling: false,
+            applicationScheduler: PipeScheduler.ThreadPool,
             logger: NullLogger.Instance,
-            useBufferRing: true)
+            useBufferRing: true,
+            receiveBudget: budget)
         {
             Generation = 1,
         };
         connection.InitializeIoCallbacks(
             requestRecvResubmit ?? (static (_, _) => { }),
             static (_, _) => { },
-            (_, _, reason) => closeRequests.Add(reason));
+            static (_, _) => { },
+            static _ => { });
         return connection;
     }
 
     private static void DriveIntoBackpressure(IoUringConnection connection)
     {
         // The application has not read anything, so the first chunk over the pause threshold leaves the flush pending.
-        connection.OnRecvCompleteFromBuffer(new byte[PauseThreshold])
+        connection.OnReceived(new byte[PauseThreshold])
             .Should().Be(IoUringConnection.RecvOutcome.Deferred);
         connection.RecvRearmPending.Should().BeTrue();
     }
@@ -57,8 +60,8 @@ public class ReceiveBackpressureTests
     {
         if (!Ring.IsSupported) return;
         using var ring = new Ring(64);
-        var closes = new List<ConnectionAbortedException?>();
-        var connection = CreateConnection(ring, closes);
+        var budget = new ReceiveBudget(1L << 30);
+        var connection = CreateConnection(ring, budget: budget);
         try
         {
             DriveIntoBackpressure(connection);
@@ -67,11 +70,12 @@ public class ReceiveBackpressureTests
             var chunk = new byte[ReceiveBufferSize];
             for (int i = 0; i < 1536; i++)
             {
-                connection.OnRecvCompleteFromBuffer(chunk)
+                connection.OnReceived(chunk)
                     .Should().Be(IoUringConnection.RecvOutcome.Deferred);
             }
 
-            closes.Should().BeEmpty("the data was already received from the peer and must not be thrown away");
+            connection.ReceiveEnded.Should().BeFalse("the data was already received from the peer and must not be thrown away");
+            budget.Used.Should().Be(1536 * ReceiveBufferSize);
         }
         finally
         {
@@ -84,8 +88,8 @@ public class ReceiveBackpressureTests
     {
         if (!Ring.IsSupported) return;
         using var ring = new Ring(64);
-        var closes = new List<ConnectionAbortedException?>();
-        var connection = CreateConnection(ring, closes);
+        var budget = new ReceiveBudget(1L << 30);
+        var connection = CreateConnection(ring, budget: budget);
         try
         {
             DriveIntoBackpressure(connection);
@@ -93,10 +97,9 @@ public class ReceiveBackpressureTests
             var chunk = new byte[ReceiveBufferSize];
             IoUringConnection.RecvOutcome outcome = IoUringConnection.RecvOutcome.Deferred;
             for (int i = 0; i < 64 * 1024 && outcome == IoUringConnection.RecvOutcome.Deferred; i++)
-                outcome = connection.OnRecvCompleteFromBuffer(chunk);
+                outcome = connection.OnReceived(chunk);
 
-            outcome.Should().Be(IoUringConnection.RecvOutcome.Closed);
-            closes.Should().ContainSingle().Which.Should().NotBeNull();
+            outcome.Should().Be(IoUringConnection.RecvOutcome.Shutdown);
         }
         finally
         {
@@ -105,45 +108,83 @@ public class ReceiveBackpressureTests
     }
 
     [Fact]
-    public void EofWithNoBackpressure_IsNotDeferred()
+    public void ProcessBudget_IsSharedByConnections_AndReturnedWhenTheirDataIsDropped()
     {
         if (!Ring.IsSupported) return;
         using var ring = new Ring(64);
-        var connection = CreateConnection(ring, []);
+        var budget = new ReceiveBudget(3 * ReceiveBufferSize);
+        var first = CreateConnection(ring, budget: budget);
+        var second = CreateConnection(ring, budget: budget);
+        var chunk = new byte[ReceiveBufferSize];
         try
         {
-            connection.TryDeferReceiveEof().Should().BeFalse();
-            connection.ReceiveEofPending.Should().BeFalse();
+            DriveIntoBackpressure(first);
+            DriveIntoBackpressure(second);
+            first.OnReceived(chunk).Should().Be(IoUringConnection.RecvOutcome.Deferred);
+            first.OnReceived(chunk).Should().Be(IoUringConnection.RecvOutcome.Deferred);
+            second.OnReceived(chunk).Should().Be(IoUringConnection.RecvOutcome.Deferred);
+            second.OnReceived(chunk).Should().Be(IoUringConnection.RecvOutcome.Shutdown, "the budget is used up");
+            budget.Used.Should().Be(3 * ReceiveBufferSize, "a refused reservation is not kept");
+
+            first.EndReceive(null);
+            budget.Used.Should().Be(ReceiveBufferSize);
         }
         finally
         {
-            connection.ForceCleanupAfterRingClosed();
+            first.ForceCleanupAfterRingClosed();
+            second.ForceCleanupAfterRingClosed();
         }
+
+        budget.Used.Should().Be(0);
     }
 
     [Fact]
-    public async Task EofBehindQueuedData_IsDeferredUntilTheDataIsDelivered()
+    public void EofWithNoBackpressure_EndsTheInputAtOnce()
+    {
+        if (!Ring.IsSupported) return;
+        using var ring = new Ring(64);
+        var connection = CreateConnection(ring);
+        connection.OnReceiveEof();
+        connection.ReceiveEnded.Should().BeTrue();
+        connection.ForceCleanupAfterRingClosed();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EofBehindQueuedData_IsPublishedAfterTheData_UnlessAShutdownComesFirst(bool shutDownFirst)
     {
         if (!Ring.IsSupported) return;
         using var ring = new Ring(64);
         var resubmit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var scheduler = new IoUringPipeScheduler(static () => { });
-        var connection = CreateConnection(ring, [], (_, _) => resubmit.TrySetResult(), scheduler);
+        var connection = CreateConnection(ring, (_, _) => resubmit.TrySetResult(), scheduler);
         try
         {
             DriveIntoBackpressure(connection);
             const int QueuedTail = 3 * ReceiveBufferSize;
             for (int i = 0; i < 3; i++)
+                connection.OnReceived(new byte[ReceiveBufferSize]).Should().Be(IoUringConnection.RecvOutcome.Deferred);
+
+            connection.OnReceiveEof();
+            connection.ReceiveEofPending.Should().BeTrue("data is still queued behind the paused pipe");
+            connection.ReceiveEnded.Should().BeFalse();
+
+            PipeReader input = connection.Transport.Input;
+            if (shutDownFirst)
             {
-                connection.OnRecvCompleteFromBuffer(new byte[ReceiveBufferSize])
-                    .Should().Be(IoUringConnection.RecvOutcome.Deferred);
+                var reason = new ConnectionAbortedException("test");
+                connection.RecordShutdown(reason);
+                connection.EndReceive(null);
+                scheduler.DrainWorkItems();
+                await resubmit.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                connection.ResumeReceiveAfterFlush().Should().Be(IoUringConnection.RecvOutcome.Ended);
+                (await FluentActions.Awaiting(() => input.ReadAsync().AsTask()).Should().ThrowAsync<ConnectionAbortedException>())
+                    .Which.Should().BeSameAs(reason);
+                return;
             }
 
-            connection.TryDeferReceiveEof().Should().BeTrue("data is still queued behind the paused pipe");
-            connection.ReceiveEofPending.Should().BeTrue();
-
             // The application drains the pipe, which completes the pending flush and requests the resubmit.
-            var input = connection.Transport.Input;
             var first = await input.ReadAsync();
             long delivered = first.Buffer.Length;
             input.AdvanceTo(first.Buffer.End);
@@ -151,14 +192,13 @@ public class ReceiveBackpressureTests
             scheduler.DrainWorkItems();
             await resubmit.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
-            connection.ResumeReceiveAfterFlush().Should().Be(IoUringConnection.RecvOutcome.Continue);
+            connection.ResumeReceiveAfterFlush().Should().Be(IoUringConnection.RecvOutcome.Ended);
 
             var second = await input.ReadAsync();
             delivered += second.Buffer.Length;
+            second.IsCompleted.Should().BeTrue();
             input.AdvanceTo(second.Buffer.End);
-
             delivered.Should().Be(PauseThreshold + QueuedTail, "everything received before the EOF must reach the application");
-            connection.ReceiveEofPending.Should().BeTrue("the listener completes the input only now, after the data");
         }
         finally
         {
@@ -171,8 +211,8 @@ public class ReceiveBackpressureTests
     {
         if (!Ring.IsSupported) return;
         using var ring = new Ring(64);
-        var first = CreateConnection(ring, []);
-        var second = CreateConnection(ring, []);
+        var first = CreateConnection(ring);
+        var second = CreateConnection(ring);
         try
         {
             // Both use connectionId 0 / generation 1, as two workers (or listeners) do for their first connection.

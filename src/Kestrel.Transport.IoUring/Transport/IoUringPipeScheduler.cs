@@ -66,9 +66,9 @@ internal sealed class IoUringPipeScheduler : PipeScheduler
     /// </summary>
     public void DrainWorkItems()
     {
-        // Clear BEFORE draining so any producer enqueuing during/after the drain
-        // still races to publish a wake (correctness: we never miss a signal).
-        Volatile.Write(ref _signalPending, 0);
+        // Clear before draining, with a full fence: a producer that still saw the old value skips its wake, so its item
+        // must be visible to the drain below. A release store does not order that (Kestrel's IOQueue fences here too).
+        Interlocked.Exchange(ref _signalPending, 0);
         int drained = 0;
         while (_queue.TryDequeue(out var work))
         {

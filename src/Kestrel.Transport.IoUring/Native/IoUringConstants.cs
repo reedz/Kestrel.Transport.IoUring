@@ -69,6 +69,7 @@ internal static class IoUringConstants
     public const int SOL_SOCKET = 1;
     public const int SO_REUSEADDR = 2;
     public const int SO_REUSEPORT = 15;
+    public const int SO_LINGER = 13;
     public const int IPPROTO_TCP = 6;
     public const int TCP_NODELAY = 1;
     public const int SHUT_RDWR = 2;
@@ -89,7 +90,19 @@ internal static class IoUringConstants
     public const int ECONNABORTED = 103;
     public const int ECANCELED = 125;
     public const int EFD_NONBLOCK = 0x800;
+    public const int EPIPE = 32;
+    public const int ENETDOWN = 100;
+    public const int ENETUNREACH = 101;
+    public const int ECONNRESET = 104;
+    public const int ENOBUFS = 105;
     public const int ENOTCONN = 107;
+    public const int ETIMEDOUT = 110;
+    public const int EHOSTUNREACH = 113;
+
+    public const int F_DUPFD_CLOEXEC = 1030;
+
+    /// <summary>send(2) flag: EPIPE without raising SIGPIPE.</summary>
+    public const uint MSG_NOSIGNAL = 0x4000;
 
     // Multishot flags — set in the SQE OpFlags field for ACCEPT/RECV.
     public const uint IORING_ACCEPT_MULTISHOT = 1u << 0;

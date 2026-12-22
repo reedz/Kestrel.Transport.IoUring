@@ -324,25 +324,13 @@ internal sealed class IoUringMultiListener : IConnectionListener, IIoUringListen
         if (Volatile.Read(ref _acceptsClosedToApp) != 0)
             return null;
 
-        try
-        {
-            await _acceptReadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            return null;
-        }
-
+        await _acceptReadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (Volatile.Read(ref _acceptsClosedToApp) != 0)
                 return null;
 
             return await _mergedChannel.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            return null;
         }
         catch (ChannelClosedException)
         {

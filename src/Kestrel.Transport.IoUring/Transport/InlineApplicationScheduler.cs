@@ -1,0 +1,23 @@
+using System.IO.Pipelines;
+using Microsoft.Extensions.Logging;
+
+namespace Kestrel.Transport.IoUring.Transport;
+
+/// <summary>
+/// Runs application continuations on the ring's thread (<see cref="IoUringTransportOptions.UnsafeInlineScheduling"/>). A pipe
+/// runs completion callbacks before it wakes a waiting reader, so a callback that throws must not get out of here.
+/// </summary>
+internal sealed class InlineApplicationScheduler(ILogger logger) : PipeScheduler
+{
+    public override void Schedule(Action<object?> action, object? state)
+    {
+        try
+        {
+            action(state);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "An application callback failed on the io_uring thread.");
+        }
+    }
+}

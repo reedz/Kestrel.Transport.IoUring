@@ -477,7 +477,7 @@ public class ListenerRecvRetryStateTests
             localEndPoint: null,
             receiveBufferSize: 1,
             transportScheduler: scheduler,
-            unsafeInlineScheduling: false,
+            applicationScheduler: System.IO.Pipelines.PipeScheduler.ThreadPool,
             logger: NullLogger.Instance,
             useBufferRing: false)
         {

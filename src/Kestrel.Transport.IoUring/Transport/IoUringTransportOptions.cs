@@ -34,6 +34,15 @@ public sealed class IoUringTransportOptions
     internal long? MaxReadBufferSize { get; set; } = 1024 * 1024;
     internal long? MaxWriteBufferSize { get; set; } = 64 * 1024;
 
+    private static readonly bool s_finOnError =
+        AppContext.TryGetSwitch("Microsoft.AspNetCore.Server.Kestrel.FinOnError", out bool enabled) && enabled;
+
+    /// <summary>Kestrel's compatibility switch: end failed connections with FIN instead of RST.</summary>
+    internal bool FinOnError { get; set; } = s_finOnError;
+
+    // Process-wide unless a test sets its own.
+    internal ReceiveBudget ReceiveBudget { get; set; } = ReceiveBudget.Shared;
+
     internal IoUringTransportOptions Clone() => (IoUringTransportOptions)MemberwiseClone();
 
     /// <summary>

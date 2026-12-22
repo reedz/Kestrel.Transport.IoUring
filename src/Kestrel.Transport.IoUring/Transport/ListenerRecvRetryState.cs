@@ -309,7 +309,7 @@ internal sealed class ListenerRecvRetryState
             connectionState = new RecvRetryConnectionState(
                 conn.Generation,
                 conn.RecvEpoch,
-                conn.IsClosing,
+                conn.ShutdownApplied,
                 conn.HasRecvInFlight,
                 conn.RecvCancelPending,
                 conn.UsingBufferRing && self._bufferRing != null,
