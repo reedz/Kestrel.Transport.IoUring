@@ -11,7 +11,8 @@ namespace Kestrel.Transport.IoUring.Benchmarks;
 
 /// <summary>What a server process reports about itself once it is ready, so that a run can prove what it measured.</summary>
 public sealed record ServerInfo(
-    string Transport, int Rings, uint SetupFlags, bool BufferRing, bool RegisteredFiles, string Runtime, bool ServerGc, int Processors);
+    string Transport, int Rings, uint SetupFlags, bool BufferRing, bool RegisteredFiles, string Runtime, bool ServerGc, int Processors,
+    int ProcessId = 0);
 
 /// <summary>The server under test: one endpoint, one transport, the same application for all of them.</summary>
 public static class BenchServer
@@ -22,10 +23,10 @@ public static class BenchServer
     /// Transport arms: <c>sockets</c>, <c>iouring</c> (the library's defaults) and variants separated by '+', for example
     /// <c>iouring+inline+defer+rings2</c>.
     /// </summary>
-    public static Task RunAsync(string arm, int port, bool tls) =>
+    public static Task RunAsync(string arm, int port, bool tls, IPAddress address) =>
         RunAsync(
             arm,
-            options => Listen(options, IPAddress.Loopback, port, tls),
+            options => Listen(options, address, port, tls),
             HandleAsync);
 
     /// <summary>The server of <see cref="Soak"/>: HTTP on one port and TLS on the next, and warnings go to standard output.</summary>
@@ -112,7 +113,8 @@ public static class BenchServer
             parts.Contains("files") && RingsHaveFiles(),
             Environment.Version.ToString(),
             GCSettings.IsServerGC,
-            Environment.ProcessorCount);
+            Environment.ProcessorCount,
+            Environment.ProcessId);
         Console.WriteLine(ReadyPrefix + JsonSerializer.Serialize(info));
         await app.WaitForShutdownAsync();
     }
@@ -176,6 +178,18 @@ public static class BenchServer
                 response.ContentLength = s_plaintext.Length;
                 await response.Body.WriteAsync(s_plaintext);
                 break;
+            case "/page":
+                response.ContentLength = 10_000;
+                await response.Body.WriteAsync(s_large.AsMemory(0, 10_000));
+                break;
+            case "/wait":
+                await Task.Delay(5);
+                response.ContentLength = s_plaintext.Length;
+                await response.Body.WriteAsync(s_plaintext);
+                break;
+            case "/api":
+                await HandleApiAsync(context);
+                break;
             case "/large":
                 response.ContentLength = s_large.Length;
                 await response.Body.WriteAsync(s_large);
@@ -204,6 +218,28 @@ public static class BenchServer
                 response.StatusCode = StatusCodes.Status404NotFound;
                 break;
         }
+    }
+
+    private sealed record Message(string Id, string Author, DateTimeOffset Sent, string Text, string[] Reactions, bool Edited);
+
+    private sealed record Thread(string Id, string Channel, Message[] Messages);
+
+    private sealed record NewMessage(string Channel, string Text);
+
+    /// <summary>
+    /// A typical backend of a chat: reads JSON if there is any, waits for other services (median 15 ms, 99th percentile 200 ms) and answers
+    /// with about 1.5 KB of JSON.
+    /// </summary>
+    private static async Task HandleApiAsync(HttpContext context)
+    {
+        NewMessage? sent = context.Request.Method == HttpMethods.Post ? await context.Request.ReadFromJsonAsync<NewMessage>() : null;
+        double normal = Math.Sqrt(-2 * Math.Log(1 - Random.Shared.NextDouble())) * Math.Cos(2 * Math.PI * Random.Shared.NextDouble());
+        await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(15 * Math.Exp(1.113 * normal), 1000)));
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        await context.Response.WriteAsJsonAsync(new Thread(Guid.NewGuid().ToString(), sent?.Channel ?? "general",
+            [.. Enumerable.Range(0, 6).Select(i => new Message(
+                Guid.NewGuid().ToString(), $"user{i}@example.com", now.AddMinutes(-i), sent?.Text[..Math.Min(sent.Text.Length, 80)] ??
+                "The build is green again, and the release goes out this afternoon.", ["like", "heart"], i % 3 == 0))]));
     }
 
     private static X509Certificate2 CreateCertificate()

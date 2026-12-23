@@ -17,7 +17,7 @@ public static partial class Compare
 
     private sealed record Sample(
         int Pair, string Arm, string Workload, double Rps, double P50Ms, double P99Ms, double ServerCpuUs, double ServerCores,
-        double ClientCores, double RssMb, long Errors, string Server, string? Failure);
+        double ClientCores, double RssMb, long Errors, string Server, string? Failure, double P999Ms = 0, double MachineCores = 0);
 
     private static readonly Workload[] s_workloads =
     [
@@ -34,6 +34,29 @@ public static partial class Compare
         new("tls-64", "/plaintext", 64, Tls: true),
         new("tls-large-32", "/large", 32, Tls: true),
         new("compute-32", "/compute", 32),
+    ];
+
+    // Many connections, for a server on another machine. Only by name.
+    private static readonly Workload[] s_networkWorkloads =
+    [
+        new("json-2000", "/json", 2000),
+        new("tls-2000", "/json", 2000, Tls: true),
+        new("page-2000", "/page", 2000),
+        new("wait-2000", "/wait", 2000),
+        new("upload-2000", "/upload", 2000, Script: "wrk.method = 'POST'\nwrk.body = string.rep('x', 65536)\n"),
+        // One of five requests sends a message.
+        new("api-2000", "/api", 2000, Tls: true, Script: """
+            local body = '{"channel":"general","text":"' .. string.rep('Looks good to me. ', 40) .. '"}'
+            local n = 0
+            local post = {["Content-Type"] = "application/json"}
+            request = function()
+              n = n + 1
+              if n % 5 == 0 then return wrk.format("POST", nil, post, body) end
+              return wrk.format("GET")
+            end
+            """),
+        new("json-10000", "/json", 10_000),
+        new("tls-10000", "/json", 10_000, Tls: true),
     ];
 
     private const double NonInferior = 0.98;
@@ -58,11 +81,16 @@ public static partial class Compare
         int clientThreads = int.Parse(Get("--client-threads", "1"));
         // Comparisons that run at the same time on other CPUs need their own range of 1,000 ports.
         int firstPort = int.Parse(Get("--first-port", "20000"));
+        // The server runs on another machine, which has the same build in the same directory and is reached with ssh.
+        string? serverHost = Get("--server-host", "") is { Length: > 0 } name ? name : null;
+        string address = Get("--address", "127.0.0.1");
+        // Requests per second to compare the latency at, instead of how many requests are possible.
+        int[] rates = [.. Get("--rates", "").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(static rate => int.Parse(rate, CultureInfo.InvariantCulture))];
         string output = Get("--output", "benchmark-results.jsonl");
         string? only = Get("--workloads", "") is { Length: > 0 } list ? list : null;
         Workload[] workloads = only is null
             ? s_workloads
-            : only.Split(',').Select(name => s_workloads.Single(w => w.Name == name)).ToArray();
+            : only.Split(',').Select(wanted => s_workloads.Concat(s_networkWorkloads).Single(w => w.Name == wanted)).ToArray();
         if (arms.Length != 2)
             throw new ArgumentException("--arms takes exactly two arms, the baseline first.");
         if (pairs < 2)
@@ -74,7 +102,9 @@ public static partial class Compare
             $"client CPUs {clientCpus} ({clientThreads} threads), seed {seed}");
         // Not shared: comparisons that run at the same time would overwrite each other's samples.
         await using var log = new StreamWriter(new FileStream(output, FileMode.Append, FileAccess.Write, FileShare.None)) { AutoFlush = true };
-        var context = new RunContext(serverCpus, clientCpus, clientThreads, warmup, seconds, firstPort);
+        var context = new RunContext(serverCpus, clientCpus, clientThreads, warmup, seconds, firstPort, serverHost, address);
+        if (rates.Length > 0)
+            return await CompareAtRatesAsync(context, arms, workloads, rates, pairs, random, log);
         var ratios = new Dictionary<string, List<double>>();
         bool allPass = true, anyFail = false;
         Console.WriteLine($"{"workload",-14} {"rps " + arms[0],12} {"rps " + arms[1],12}  {"ratio",6} {"1-sided 95%",15}  {"CPU/request",11}  {"client",6}  verdict");
@@ -136,7 +166,8 @@ public static partial class Compare
         return anyFail ? 2 : allPass ? 0 : 3;
     }
 
-    private sealed record RunContext(string ServerCpus, string ClientCpus, int ClientThreads, int Warmup, int Seconds, int FirstPort);
+    private sealed record RunContext(string ServerCpus, string ClientCpus, int ClientThreads, int Warmup, int Seconds, int FirstPort,
+        string? ServerHost, string Address);
 
     private static double MedianOf(double[] values)
     {
@@ -179,6 +210,63 @@ public static partial class Compare
             estimate.Upper <= MaxLatencyRatio ? true : estimate.Lower > MaxLatencyRatio ? false : null);
     }
 
+    /// <summary>
+    /// The latency, the CPU time and the memory of both arms at the same numbers of requests per second. Fails if the 99th percentile is
+    /// certainly more than 10% worse, or if the second arm does not sustain a rate.
+    /// </summary>
+    private static async Task<int> CompareAtRatesAsync(
+        RunContext context, string[] arms, Workload[] workloads, int[] rates, int pairs, Random random, StreamWriter log)
+    {
+        // wrk2 opens the connections of a thread 5 ms apart, and calibrates for ten seconds before it records anything.
+        int Seconds(Workload workload) => Math.Max(context.Seconds, 20) + workload.Connections / context.ClientThreads / 200;
+        // On average they are missing for half of the time that opening them takes.
+        double LeastShare(Workload workload) => 0.95 - workload.Connections / context.ClientThreads * 0.0025 / Seconds(workload);
+        bool allPass = true, anyFail = false;
+        Console.WriteLine($"medians of {arms[0]} -> {arms[1]}, ratios with 1-sided 95% bounds; cores: of the process / of the whole machine");
+        foreach (Workload workload in workloads)
+        {
+            foreach (int rate in rates)
+            {
+                var samples = new List<Sample>();
+                for (int pair = 0; pair < pairs; pair++)
+                {
+                    foreach (string arm in random.Next(2) == 0 ? arms : [arms[1], arms[0]])
+                    {
+                        Sample sample = await MeasureAsync(context with { Seconds = Seconds(workload) }, pair, arm, workload, rate);
+                        sample = sample with { Workload = $"{workload.Name}@{rate}" };
+                        samples.Add(sample);
+                        await log.WriteLineAsync(JsonSerializer.Serialize(sample));
+                    }
+                }
+
+                string title = $"{workload.Name}@{rate}";
+                Sample[] bad = [.. samples.Where(s => s.Failure != null || s.Errors > 0 || s.Rps < rate * LeastShare(workload))];
+                if (bad.Length > 0)
+                {
+                    Console.WriteLine($"{title,-20} {bad.Length} of {samples.Count} samples failed: " + string.Join("; ", bad.GroupBy(static s => s.Arm).Select(static g =>
+                        $"{g.Key} {g.Count()}x, first {g.First().Failure ?? $"{g.First().Errors} errors, {g.First().Rps:N0}/s"}")));
+                    allPass = false;
+                    anyFail |= bad.Any(s => s.Arm == arms[1]);
+                    continue;
+                }
+
+                RatioEstimate Ratio(Func<Sample, double> value) => RatioEstimate.FromRatios([.. samples.GroupBy(static s => s.Pair)
+                    .Select(p => value(p.Single(s => s.Arm == arms[1])) / value(p.Single(s => s.Arm == arms[0])))]);
+                string Medians(Func<Sample, double> value, string format) => string.Join(" -> ", arms.Select(arm =>
+                    MedianOf([.. samples.Where(s => s.Arm == arm).Select(value)]).ToString(format, CultureInfo.InvariantCulture)));
+                RatioEstimate p99 = Ratio(static s => s.P99Ms), cpu = Ratio(static s => s.ServerCpuUs);
+                string verdict = p99.Upper <= MaxLatencyRatio ? "ok" : p99.Lower > MaxLatencyRatio ? "WORSE" : "inconclusive";
+                allPass &= verdict == "ok";
+                anyFail |= verdict == "WORSE";
+                Console.WriteLine($"{title,-20} p50 {Medians(static s => s.P50Ms, "F2")} ms; p99 {Medians(static s => s.P99Ms, "F2")} ms, {p99.Ratio:F2} [{p99.Lower:F2}, {p99.Upper:F2}]; " +
+                    $"p99.9 {Medians(static s => s.P999Ms, "F2")} ms; CPU/request {cpu.Ratio:F2} [{cpu.Lower:F2}, {cpu.Upper:F2}]; " +
+                    $"cores {Medians(static s => s.ServerCores, "F2")} / {Medians(static s => s.MachineCores, "F2")}; RSS {Medians(static s => s.RssMb, "F0")} MB  {verdict}");
+            }
+        }
+        Console.WriteLine(anyFail ? "RESULT: FAIL" : allPass ? "RESULT: PASS" : "RESULT: INCONCLUSIVE");
+        return anyFail ? 2 : allPass ? 0 : 3;
+    }
+
     private static int s_samples;
 
     private static async Task<Sample> MeasureAsync(RunContext context, int pair, string arm, Workload workload, int? rate)
@@ -189,13 +277,13 @@ public static partial class Compare
             int port = context.FirstPort + s_samples++ % 1000;
             // "arm@directory" runs the server from another build of the benchmarks, to compare two versions of the library.
             string[] build = arm.Split('@');
-            string[] entryPoint = build.Length == 1
-                ? [Environment.ProcessPath!, .. EntryPoint()]
-                : ["dotnet", Path.Combine(build[1], Path.GetFileName(typeof(Compare).Assembly.Location))];
-            using Process process = Start("taskset", ["-c", context.ServerCpus, .. entryPoint, "server", build[0], $"{port}", $"{workload.Tls}"]);
+            string[] arguments = ["server", build[0], $"{port}", $"{workload.Tls}"];
+            if (context.ServerHost != null)
+                arguments = [.. arguments, "0.0.0.0"];
+            using ServerProcess process = ServerProcess.Start(context.ServerHost, context.ServerCpus, build.ElementAtOrDefault(1), arguments);
             try
             {
-                server = await ReadyAsync(process);
+                server = await process.ReadyAsync();
                 ServerInfo info = JsonSerializer.Deserialize<ServerInfo>(server)!;
                 VerifyConfiguration(build[0].Split('+'), info);
 
@@ -203,20 +291,21 @@ public static partial class Compare
                 (string warmup, _) = await LoadAsync(context, workload, port, workload.Tls ? context.Warmup * 3 / 2 : context.Warmup, rate: null);
                 if (CountErrors(warmup) is > 0 and var warmupErrors)
                     throw new InvalidOperationException($"{warmupErrors} errors while warming up");
-                TimeSpan cpuBefore = process.TotalProcessorTime;
+                ServerProcess.Usage before = await process.UsageAsync();
                 long started = Stopwatch.GetTimestamp();
                 (string text, TimeSpan clientCpu) = await LoadAsync(context, workload, port, context.Seconds, rate);
                 double elapsed = Stopwatch.GetElapsedTime(started).TotalSeconds;
-                process.Refresh();
-                double serverCpu = (process.TotalProcessorTime - cpuBefore).TotalSeconds;
+                ServerProcess.Usage after = await process.UsageAsync();
+                double serverCpu = after.CpuSeconds - before.CpuSeconds;
                 double requests = double.Parse(RequestsRegex().Match(text).Groups[1].Value, CultureInfo.InvariantCulture);
                 return new(pair, arm, workload.Name, double.Parse(RpsRegex().Match(text).Groups[1].Value, CultureInfo.InvariantCulture),
                     Percentile(text, "50"), Percentile(text, "99"), serverCpu / requests * 1e6, serverCpu / elapsed,
-                    clientCpu.TotalSeconds / elapsed, process.WorkingSet64 / 1048576.0, CountErrors(text), server, Failure: null);
+                    clientCpu.TotalSeconds / elapsed, after.RssMb, CountErrors(text), server, Failure: null,
+                    rate == null ? 0 : Percentile(text, "99.9"), (after.MachineCpuSeconds - before.MachineCpuSeconds) / elapsed);
             }
             finally
             {
-                process.Kill();
+                await process.SignalAsync("KILL");
                 await process.WaitForExitAsync();
             }
         }
@@ -252,17 +341,6 @@ public static partial class Compare
     internal static string[] EntryPoint() =>
         Path.GetFileNameWithoutExtension(Environment.ProcessPath) == "dotnet" ? [typeof(Compare).Assembly.Location] : [];
 
-    private static async Task<string> ReadyAsync(Process process)
-    {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        while (await process.StandardOutput.ReadLineAsync(timeout.Token) is { } line)
-        {
-            if (line.StartsWith(BenchServer.ReadyPrefix, StringComparison.Ordinal))
-                return line[BenchServer.ReadyPrefix.Length..];
-        }
-        throw new InvalidOperationException("the server exited before it was ready");
-    }
-
     private static async Task<(string Output, TimeSpan Cpu)> LoadAsync(RunContext context, Workload workload, int port, int seconds, int? rate)
     {
         List<string> arguments =
@@ -271,6 +349,10 @@ public static partial class Compare
         ];
         if (rate is { } r)
             arguments.Add($"-R{r}");
+        // Thousands of handshakes take a cold server more than the usual 2 s, and a connection that waits for its turn is not one without an
+        // answer.
+        if (workload.Connections >= 1000)
+            arguments.AddRange(["--timeout", $"{Math.Max(10, 3 * workload.Connections / (rate ?? int.MaxValue))}s"]);
         if (workload.Close)
             arguments.AddRange(["-H", "Connection: close"]);
         string? script = null;
@@ -280,7 +362,7 @@ public static partial class Compare
             await File.WriteAllTextAsync(script, workload.Script);
             arguments.AddRange(["-s", script]);
         }
-        arguments.Add($"{(workload.Tls ? "https" : "http")}://127.0.0.1:{port}{workload.Path}");
+        arguments.Add($"{(workload.Tls ? "https" : "http")}://{context.Address}:{port}{workload.Path}");
         try
         {
             TimeSpan before = ReapedChildrenCpu();
@@ -321,7 +403,7 @@ public static partial class Compare
 
     private static double Percentile(string text, string percentile)
     {
-        Match match = Regex.Match(text, $@"^\s*{percentile}(?:\.000)?%\s+([\d.]+)(us|ms|s|m)\s*$", RegexOptions.Multiline);
+        Match match = Regex.Match(text, $@"^\s*{Regex.Escape(percentile)}0*(?:\.000)?%\s+([\d.]+)(us|ms|s|m)\s*$", RegexOptions.Multiline);
         double value = double.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
         return match.Groups[2].Value switch { "us" => value / 1000, "ms" => value, "s" => value * 1000, _ => value * 60_000 };
     }

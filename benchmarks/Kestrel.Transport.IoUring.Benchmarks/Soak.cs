@@ -74,6 +74,7 @@ public static class Soak
         int only = int.Parse(Get("--only", "-1")); // all clients of this one kind
         string host = Get("--host", "127.0.0.1");
         string? cpus = Get("--server-cpus", "") is { Length: > 0 } list ? list : null;
+        string? serverHost = Get("--server-host", "") is { Length: > 0 } name ? name : null; // reached with ssh, has the same build
 
         s_http2Window = int.Parse(Get("--h2-window", $"{s_http2Window}"));
         if (only is < -1 or > 7)
@@ -81,7 +82,7 @@ public static class Soak
         if (roundSeconds < 4 || clients < 8 || duration <= TimeSpan.Zero || restartEvery is 1 or 2)
             throw new ArgumentException("At least 8 clients, one of each kind, rounds of 4 seconds, and two rounds between restarts.");
 
-        Server? server = await StartServerAsync(arm, port, cpus);
+        Server? server = await StartServerAsync(arm, port, cpus, serverHost);
         long started = Stopwatch.GetTimestamp();
         Stats? baseline = null;
         int round = 0, roundsSinceStart = 0;
@@ -101,15 +102,14 @@ public static class Soak
                     await Task.Delay(TimeSpan.FromSeconds(roundSeconds / 4));
                     s_stopping = true;
                     long stopped = Stopwatch.GetTimestamp();
-                    using (Process kill = Process.Start("kill", ["-TERM", $"{server.Process.Id}"]))
-                        await kill.WaitForExitAsync();
+                    await server.Process.SignalAsync("TERM");
                     await stop.CancelAsync();
                     Server ending = server;
                     server = null;
                     await ending.EndAsync(s_patience, "the server did not stop within 60 s");
                     await Task.WhenAll(load).WaitAsync(2 * s_patience);
                     Console.WriteLine($"{Elapsed()} round {round}: stopped under load in {Stopwatch.GetElapsedTime(stopped).TotalSeconds:F1} s");
-                    server = await StartServerAsync(arm, port, cpus);
+                    server = await StartServerAsync(arm, port, cpus, serverHost);
                     baseline = null;
                     roundsSinceStart = 0;
                     continue;
@@ -139,8 +139,7 @@ public static class Soak
             // The last one has to stop properly as well.
             if (server is { } last)
             {
-                using (Process kill = Process.Start("kill", ["-TERM", $"{last.Process.Id}"]))
-                    await kill.WaitForExitAsync();
+                await last.Process.SignalAsync("TERM");
                 server = null;
                 await last.EndAsync(s_patience, "the server did not stop within 60 s");
             }
@@ -153,7 +152,7 @@ public static class Soak
         {
             if (server != null)
             {
-                server.Process.Kill();
+                await server.Process.SignalAsync("KILL");
                 await server.EndAsync(s_patience, "the server cannot be killed", killed: true);
             }
         }
@@ -172,7 +171,7 @@ public static class Soak
             s_failures.Enqueue($"{DateTime.UtcNow:HH:mm:ss} {message}");
     }
 
-    private sealed record Server(Process Process, Task Log)
+    private sealed record Server(ServerProcess Process, Task Log)
     {
         /// <summary>Waits for the end and for the last line the server wrote: errors often come with the shutdown.</summary>
         public async Task EndAsync(TimeSpan limit, string complaint, bool killed = false)
@@ -184,7 +183,7 @@ public static class Soak
             catch (TimeoutException)
             {
                 Fail(complaint);
-                Process.Kill();
+                await Process.SignalAsync("KILL");
                 await Process.WaitForExitAsync();
                 killed = true;
             }
@@ -195,27 +194,21 @@ public static class Soak
         }
     }
 
-    private static async Task<Server> StartServerAsync(string arm, int port, string? cpus)
+    private static async Task<Server> StartServerAsync(string arm, int port, string? cpus, string? host)
     {
-        string[] self = [Environment.ProcessPath!, .. Compare.EntryPoint(), "soak-server", arm, $"{port}"];
-        string[] command = cpus == null ? self : ["taskset", "-c", cpus, .. self];
-        var start = new ProcessStartInfo(command[0], command[1..]) { RedirectStandardOutput = true };
-        Process server = Process.Start(start)!;
+        ServerProcess server = ServerProcess.Start(host, cpus, directory: null, ["soak-server", arm, $"{port}"]);
         try
         {
-            string? line = await server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(60));
-            if (line?.StartsWith(BenchServer.ReadyPrefix, StringComparison.Ordinal) != true)
-                throw new InvalidOperationException($"The server did not start: {line}");
-            Console.WriteLine(line);
+            Console.WriteLine(await server.ReadyAsync());
         }
         catch
         {
-            server.Kill();
+            await server.SignalAsync("KILL");
             throw;
         }
         return new(server, Task.Run(async () =>
         {
-            while (await server.StandardOutput.ReadLineAsync() is { } text)
+            while (await server.Output.ReadLineAsync() is { } text)
                 Fail("server: " + text);
         }));
     }
