@@ -170,6 +170,8 @@ public class DirectSendTests
             }
 
             queued.Should().NotBeEmpty();
+            if (queue == Queue.NobodyRuns)
+                queued.Count.Should().BeLessThanOrEqualTo(DirectSends.Capacity, "they would pile up while the ThreadPool is blocked");
             await server.DisposeAsync().AsTask().WaitAsync(Short);
             await listener.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
             listener.Teardown.Should().Be(IoUringConnectionListener.TeardownOutcome.Quiesced);
@@ -184,6 +186,65 @@ public class DirectSendTests
             DirectSend.QueueForTests = null;
             await listener.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
         }
+    }
+
+    [Fact]
+    public unsafe void RingThatIsAlwaysBusy_TakesBackWhatNobodyBegins_AndASealedOneOffersNothing()
+    {
+        if (!Ring.IsSupported) return;
+
+        using var ring = new Ring(8);
+        var scheduler = new IoUringPipeScheduler(static () => { });
+        var sends = new DirectSends(ring, scheduler, limit: 100_000);
+        var send = new DirectSend(Unit.ReceiveBackpressureTests.CreateConnection(ring, scheduler: scheduler), socketFd: -1, sends);
+        DirectSend.QueueForTests = static _ => { };
+        try
+        {
+            sends.ShouldOffer(100_000).Should().BeFalse();
+            sends.ShouldOffer(100_001).Should().BeTrue();
+            send.TryOffer(null, 0).Should().BeTrue();
+        }
+        finally
+        {
+            DirectSend.QueueForTests = null;
+        }
+
+        int passes = 1;
+        while (!sends.TakeBack(idle: false))
+            (++passes).Should().BeLessThan(1000);
+
+        passes.Should().BeGreaterThan(10, "another thread needs a moment");
+        send.IsOpen.Should().BeFalse();
+        ring.SealSubmissions();
+        sends.ShouldOffer(1_000_000).Should().BeFalse();
+    }
+
+    [Fact]
+    public unsafe void SendsThatFinishedTogether_DoNotKeepEachOtherInMemory()
+    {
+        if (!Ring.IsSupported) return;
+
+        using var ring = new Ring(8);
+        var scheduler = new IoUringPipeScheduler(static () => { });
+        var sends = new DirectSends(ring, scheduler, limit: 0);
+        DirectSend[] finished = [.. Enumerable.Range(0, 3).Select(_ =>
+            new DirectSend(Unit.ReceiveBackpressureTests.CreateConnection(ring, scheduler: scheduler), socketFd: -1, sends))];
+        DirectSend.QueueForTests = static item => item.Execute();
+        try
+        {
+            foreach (DirectSend send in finished)
+                send.TryOffer(null, 0).Should().BeTrue();
+        }
+        finally
+        {
+            DirectSend.QueueForTests = null;
+        }
+        finished[2].NextFinished.Should().Be(finished[1]);
+
+        scheduler.DrainWorkItems();
+
+        ring.DirectSends.Should().Be(0);
+        finished.Should().OnlyContain(static send => send.NextFinished == null && !send.IsOpen);
     }
 
     [Fact]

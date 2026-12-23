@@ -751,7 +751,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                         // Completions that found the queue full have to be fetched, even while there are always newer ones to handle.
                         if (_ring.HasUnsubmittedSqes || _ring.HasNodropOverflowBacklog)
                             _ring.Submit();
-                        if (!_ring.TryPeekCompletion(out _) && _directSends!.TakeBack())
+                        if (_directSends!.TakeBack(idle: !_ring.TryPeekCompletion(out _)))
                             _ring.Submit();
                         if (!_ring.TryPeekCompletion(out _))
                             WaitForCompletions();
@@ -897,6 +897,8 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
             while (DrainLoopQueues())
             {
             }
+            if (_ring.OutstandingOperations != 0)
+                return false; // cannot happen: the ring is sealed
             // Unregistering fixed files is reserved to the issuer on newer SINGLE_ISSUER kernels, so the remaining
             // sockets are closed here, on the thread that owns the ring.
             CloseRemainingSockets();

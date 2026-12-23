@@ -451,6 +451,8 @@ public sealed class Ring : IDisposable
     /// </summary>
     internal void SealSubmissions() => _submissionsSealed = true;
 
+    internal bool IsSealed => _submissionsSealed;
+
     /// <summary>True when SQEs have been prepared but not yet submitted.</summary>
     internal bool HasStagedSqes => _sq.HasStaged;
 

@@ -11,7 +11,8 @@ namespace Kestrel.Transport.IoUring.Transport;
 /// A ring sends inside io_uring_enter, on its own thread: about 40 us for 128 KB. If there is much to send, it falls behind while other
 /// processors are idle, and once behind it took up to half a second to catch up (measured at 70% load). So what exceeds a limit in one
 /// submission is offered to other threads, which send with a system call as SocketTransport does. That costs more in total, hence not
-/// everything. The ring takes back what nobody has begun when it has nothing else to do.
+/// everything. The ring takes back what nobody has begun when it has nothing else to do, or after a while: the ThreadPool's threads may
+/// all be blocked.
 /// </para>
 /// The limit is the number of bytes the ring sends itself in one submission. int.MaxValue: everything. 0: nothing, not even small sends
 /// (tests).
@@ -21,9 +22,14 @@ internal sealed class DirectSends(Ring ring, IoUringPipeScheduler scheduler, int
     internal const int DefaultLimit = 512 * 1024;
     private const int SmallSend = 16 * 1024; // cheaper than handing it over
 
+    private const int PatientPasses = 64; // some milliseconds
+
     // More would only wait: so many threads can send at the same time, and as many again are ready for them.
-    private readonly int _capacity = limit == 0 ? int.MaxValue : 2 * Environment.ProcessorCount;
+    private static readonly int s_capacity = 2 * Environment.ProcessorCount;
     private readonly List<DirectSend> _open = [];
+    // Work items the ThreadPool has not run yet, also those whose sends have been taken back: they must not pile up if it is blocked.
+    private int _queued;
+    private int _passes;
     private int _waits;
 
     internal IoUringPipeScheduler Scheduler => scheduler;
@@ -35,8 +41,17 @@ internal sealed class DirectSends(Ring ring, IoUringPipeScheduler scheduler, int
         limit != int.MaxValue &&
         ring.StagedSendBytes + bytes > limit &&
         (bytes >= SmallSend || limit == 0) &&
-        _open.Count < _capacity &&
-        !ring.UsesSqPollThread;
+        _open.Count < s_capacity &&
+        Volatile.Read(ref _queued) < s_capacity &&
+        !ring.UsesSqPollThread &&
+        !ring.IsSealed;
+
+    internal static int Capacity => s_capacity;
+
+    internal void OnQueueing() => Interlocked.Increment(ref _queued);
+
+    /// <summary>Any thread.</summary>
+    internal void OnDequeued() => Interlocked.Decrement(ref _queued);
 
     internal void Add(DirectSend send)
     {
@@ -55,13 +70,23 @@ internal sealed class DirectSends(Ring ring, IoUringPipeScheduler scheduler, int
         ring.DirectSends--;
     }
 
-    /// <summary>The ring is about to wait: it can do what no other thread has begun. True if there was something.</summary>
-    internal bool TakeBack()
+    /// <summary>
+    /// Once in each pass of the loop. If the ring is about to wait, or has been busy for long, it does what no other thread has begun. True
+    /// if there was something.
+    /// </summary>
+    internal bool TakeBack(bool idle)
     {
+        if (_open.Count == 0)
+        {
+            _passes = 0;
+            return false;
+        }
+
         // Tests that offer everything want both to happen.
-        if (_open.Count == 0 || limit == 0 && ++_waits % 2 == 0)
+        if (idle ? limit == 0 && ++_waits % 2 == 0 : ++_passes < PatientPasses)
             return false;
 
+        _passes = 0;
         int before = _open.Count;
         for (int i = before - 1; i >= 0; i--)
             _open[i].TryTakeBack();
@@ -103,6 +128,7 @@ internal sealed unsafe class DirectSend(IoUringConnection connection, int socket
         _data = data;
         _length = length;
         Volatile.Write(ref _state, Offered);
+        sends.OnQueueing(); // should queueing itself fail, there is room for one less from now on
         try
         {
             if (QueueForTests is { } queue)
@@ -130,6 +156,7 @@ internal sealed unsafe class DirectSend(IoUringConnection connection, int socket
 
     void IThreadPoolWorkItem.Execute()
     {
+        sends.OnDequeued();
         // It may have been taken back, or even been offered again and be queued twice.
         if (Interlocked.CompareExchange(ref _state, Claimed, Offered) != Offered)
             return;

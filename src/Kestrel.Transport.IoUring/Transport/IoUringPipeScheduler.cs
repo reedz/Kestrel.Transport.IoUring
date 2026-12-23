@@ -90,6 +90,7 @@ internal sealed class IoUringPipeScheduler(Action wakeIoLoop) : PipeScheduler
         for (DirectSend? send = Interlocked.Exchange(ref _finishedSends, null); send != null; drained++)
         {
             DirectSend? next = send.NextFinished;
+            send.NextFinished = null; // or a connection that stays would keep others that have ended
             try
             {
                 send.Complete();
