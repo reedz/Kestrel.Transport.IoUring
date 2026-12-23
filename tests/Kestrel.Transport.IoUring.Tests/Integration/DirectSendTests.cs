@@ -67,7 +67,7 @@ public class DirectSendTests
             }
 
             if (!ring.UsesSqPollThread)
-                listener.DirectSendsForTests.Should().BeGreaterThan(0);
+                listener.DirectSendsForTests.SentElsewhereForTests.Should().BeGreaterThan(0);
             foreach (var server in servers)
                 await server.DisposeAsync().AsTask().WaitAsync(Short);
         }
@@ -95,10 +95,10 @@ public class DirectSendTests
             new Random(1).NextBytes(response);
             await server.Transport.Output.WriteAsync(response).AsTask().WaitAsync(Short);
             await Task.Delay(200);
-            long tries = listener.DirectSendsForTests;
+            long tries = listener.DirectSendsForTests.OfferedForTests;
             tries.Should().BePositive();
             await Task.Delay(200);
-            listener.DirectSendsForTests.Should().Be(tries, "nobody tries again before there is room");
+            listener.DirectSendsForTests.OfferedForTests.Should().Be(tries, "nobody tries again before there is room");
             ((IoUringConnection)server).HasSendInFlight.Should().BeTrue();
             ((IoUringConnection)server).SendNeedsDescriptor.Should().BeFalse("the ring waits for room");
 
@@ -131,8 +131,10 @@ public class DirectSendTests
 
         const int Rounds = 30, Length = 50_000;
         var queued = new System.Collections.Concurrent.ConcurrentQueue<IThreadPoolWorkItem>();
+        int offers = 0;
         DirectSend.QueueForTests = item =>
         {
+            offers++;
             if (queue == Queue.FailsAfterSomebodyRan)
                 item.Execute();
             queued.Enqueue(item);
@@ -140,7 +142,8 @@ public class DirectSendTests
                 throw new OutOfMemoryException("injected");
         };
         var pool = new Conformance.PoisoningMemoryPool();
-        var (listener, ring) = CreateListener(pool);
+        // With a limit, a ring that has nothing else to do takes back every time.
+        var (listener, ring) = CreateListener(pool, limit: 1);
         using Socket client = await ConnectAsync((IPEndPoint)listener.EndPoint);
         try
         {
@@ -155,21 +158,14 @@ public class DirectSendTests
                 {
                     if (queue == Queue.FailsButSomebodyRunsLater && queued.TryDequeue(out var late))
                         late.Execute();
-                    if (queue == Queue.NobodyRuns)
-                        listener.WakeIoLoopForTests(); // it takes them back every other time
-                    using var patience = new CancellationTokenSource(queue == Queue.NobodyRuns ? 50 : 10_000);
-                    try
-                    {
-                        int read = await client.ReceiveAsync(received.AsMemory(count), SocketFlags.None, patience.Token);
-                        read.Should().BePositive();
-                        count += read;
-                    }
-                    catch (OperationCanceledException) when (queue == Queue.NobodyRuns) { }
+                    int read = await client.ReceiveAsync(received.AsMemory(count), SocketFlags.None).AsTask().WaitAsync(Short);
+                    read.Should().BePositive();
+                    count += read;
                 }
                 received.AsSpan().SequenceEqual(response).Should().BeTrue($"round {round}");
             }
 
-            queued.Should().NotBeEmpty();
+            offers.Should().BePositive();
             if (queue == Queue.NobodyRuns)
                 queued.Count.Should().BeLessThanOrEqualTo(DirectSends.Capacity, "they would pile up while the ThreadPool is blocked");
             await server.DisposeAsync().AsTask().WaitAsync(Short);
@@ -245,6 +241,125 @@ public class DirectSendTests
 
         ring.DirectSends.Should().Be(0);
         finished.Should().OnlyContain(static send => send.NextFinished == null && !send.IsOpen);
+    }
+
+    [Fact]
+    public unsafe void OldWorkItem_MayTakeTheNewerOffer_ButEachIsSentOnce()
+    {
+        if (!Ring.IsSupported) return;
+
+        using var listening = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listening.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listening.Listen();
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        client.Connect(listening.LocalEndPoint!);
+        using Socket server = listening.Accept();
+        using var ring = new Ring(8);
+        var scheduler = new IoUringPipeScheduler(static () => { });
+        var sends = new DirectSends(ring, scheduler, limit: 1);
+        var send = new DirectSend(Unit.ReceiveBackpressureTests.CreateConnection(ring, scheduler: scheduler), (int)server.Handle, sends);
+        var items = new List<IThreadPoolWorkItem>();
+        DirectSend.QueueForTests = items.Add;
+        try
+        {
+            fixed (byte* first = "first"u8, second = "second"u8)
+            {
+                send.TryOffer(first, 5).Should().BeTrue();
+                sends.TakeBack(idle: true).Should().BeTrue();
+                send.TryOffer(second, 6).Should().BeTrue();
+                items.Should().HaveCount(2);
+
+                items[0].Execute(); // was queued for the first
+                items[1].Execute();
+                scheduler.DrainWorkItems();
+            }
+        }
+        finally
+        {
+            DirectSend.QueueForTests = null;
+        }
+
+        server.Shutdown(SocketShutdown.Send);
+        var received = new byte[100];
+        int count = 0, read;
+        while ((read = client.Receive(received, count, received.Length - count, SocketFlags.None)) > 0)
+            count += read;
+        System.Text.Encoding.ASCII.GetString(received, 0, count).Should().Be("second");
+        sends.SentElsewhereForTests.Should().Be(1);
+        ring.DirectSends.Should().Be(0);
+        sends.ShouldOffer(100_000).Should().BeTrue("nothing is queued or open any more");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AbortWhileTheSendIsOffered_LetsNothingBeSentAfterIt(bool queueFails)
+    {
+        if (!Ring.IsSupported || TestTransport.RingLane == "sqpoll") return;
+
+        IThreadPoolWorkItem? offered = null;
+        IoUringConnection? server = null;
+        DirectSend.QueueForTests = item =>
+        {
+            offered = item;
+            server!.RecordShutdown(new ConnectionAbortedException("test")); // by another thread; the ring does not know yet
+            if (queueFails)
+                throw new OutOfMemoryException("injected");
+            item.Execute();
+        };
+        var (listener, _) = CreateListener();
+        using Socket client = await ConnectAsync((IPEndPoint)listener.EndPoint);
+        try
+        {
+            server = (IoUringConnection)(await listener.AcceptAsync().AsTask().WaitAsync(Short))!;
+            await server.Transport.Output.WriteAsync(new byte[50_000]).AsTask().WaitAsync(Short);
+
+            Func<Task<int>> receive = () => client.ReceiveAsync(new byte[1]).WaitAsync(Short);
+            (await receive.Should().ThrowAsync<SocketException>("not a byte is sent")).Which.SocketErrorCode.Should().Be(SocketError.ConnectionReset);
+            offered.Should().NotBeNull();
+        }
+        finally
+        {
+            DirectSend.QueueForTests = null;
+            await listener.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+        }
+    }
+
+    [Fact]
+    public async Task StuckRingThatIsDisposed_LetsNobodyBeginItsSends()
+    {
+        if (!Ring.IsSupported || TestTransport.RingLane == "sqpoll") return;
+
+        using var release = new ManualResetEventSlim(false);
+        using var stuck = new ManualResetEventSlim(false);
+        IThreadPoolWorkItem? offered = null;
+        DirectSend.QueueForTests = item =>
+        {
+            offered = item;
+            stuck.Set();
+            release.Wait();
+        };
+        var (listener, _) = CreateListener();
+        listener.TeardownDrainTimeout = listener.ShutdownStepTimeout = TimeSpan.FromMilliseconds(200);
+        using Socket client = await ConnectAsync((IPEndPoint)listener.EndPoint);
+        try
+        {
+            ConnectionContext server = (await listener.AcceptAsync().AsTask().WaitAsync(Short))!;
+            await server.Transport.Output.WriteAsync(new byte[50_000]).AsTask().WaitAsync(Short);
+            stuck.Wait(Short).Should().BeTrue();
+            await listener.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+            IoUringQuarantine.Contains(listener).Should().BeTrue();
+
+            offered!.Execute();
+
+            await Task.Delay(50);
+            client.Available.Should().Be(0);
+        }
+        finally
+        {
+            DirectSend.QueueForTests = null;
+            release.Set();
+        }
     }
 
     [Fact]
@@ -337,10 +452,10 @@ public class DirectSendTests
         }
     }
 
-    private static (IoUringConnectionListener Listener, Ring Ring) CreateListener(System.Buffers.MemoryPool<byte>? pool = null)
+    private static (IoUringConnectionListener Listener, Ring Ring) CreateListener(System.Buffers.MemoryPool<byte>? pool = null, int limit = 0)
     {
         var options = TestTransport.Apply(new IoUringTransportOptions { ThreadCount = 1, MaxWriteBufferSize = null });
-        options.DirectSendLimit = 0;
+        options.DirectSendLimit = limit;
         if (pool != null)
             options.MemoryPoolFactory = () => pool;
         var ring = new Ring((uint)options.EffectiveRingSize, options.SetupFlags);

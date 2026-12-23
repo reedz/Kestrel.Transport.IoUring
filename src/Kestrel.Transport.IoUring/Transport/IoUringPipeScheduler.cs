@@ -107,7 +107,7 @@ internal sealed class IoUringPipeScheduler(Action wakeIoLoop) : PipeScheduler
             }
             send = next;
         }
-        while (drained < MaxDrained && _queue.TryDequeue(out var work))
+        for (int i = 0; i < MaxDrained && _queue.TryDequeue(out var work); i++)
         {
             work.Callback(work.State);
             drained++;

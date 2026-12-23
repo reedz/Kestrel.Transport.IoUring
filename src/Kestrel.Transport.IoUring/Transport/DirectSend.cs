@@ -35,6 +35,7 @@ internal sealed class DirectSends(Ring ring, IoUringPipeScheduler scheduler, int
     internal IoUringPipeScheduler Scheduler => scheduler;
 
     internal long OfferedForTests { get; private set; }
+    internal long SentElsewhereForTests { get; private set; }
 
     /// <summary>Whether the ring has enough to send already. (A poll thread of the kernel is another thread anyway.)</summary>
     internal bool ShouldOffer(int bytes) =>
@@ -52,6 +53,8 @@ internal sealed class DirectSends(Ring ring, IoUringPipeScheduler scheduler, int
 
     /// <summary>Any thread.</summary>
     internal void OnDequeued() => Interlocked.Decrement(ref _queued);
+
+    internal void OnSentElsewhere() => SentElsewhereForTests++;
 
     internal void Add(DirectSend send)
     {
@@ -181,6 +184,8 @@ internal sealed unsafe class DirectSend(IoUringConnection connection, int socket
     internal void Complete()
     {
         Volatile.Write(ref _state, Idle);
+        if (_result > 0)
+            sends.OnSentElsewhere();
         End(_result);
     }
 

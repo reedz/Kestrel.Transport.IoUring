@@ -466,7 +466,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
 
     internal System.IO.Pipelines.PipeScheduler? LoopSchedulerForTests => _pipeScheduler;
 
-    internal long DirectSendsForTests => _directSends!.OfferedForTests;
+    internal DirectSends DirectSendsForTests => _directSends!;
 
     internal System.Buffers.MemoryPool<byte> MemoryPoolForTests => _memoryPool;
 

@@ -405,7 +405,10 @@ public sealed class Ring : IDisposable
     /// <summary>The calling thread is the only one that prepares requests from now on. Checked in debug builds.</summary>
     internal void TakeOwnership() => _ownerThreadId = Environment.CurrentManagedThreadId;
 
-    /// <summary>Owner thread: bytes to send in requests the kernel has not taken yet. It sends them on this thread when it does.</summary>
+    /// <summary>
+    /// Owner thread: bytes to send in requests the kernel has not taken yet; it sends them on this thread when it does. At most: if it takes
+    /// only some of the requests, all of them count until it has taken the rest.
+    /// </summary>
     internal long StagedSendBytes { get; set; }
 
     /// <summary>Owner thread: sends of this ring's connections that other threads have or are offered. They count as outstanding.</summary>

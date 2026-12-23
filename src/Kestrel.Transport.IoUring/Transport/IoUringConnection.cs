@@ -759,6 +759,8 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     /// </summary>
     internal void AbandonWhileLoopIsWedged()
     {
+        // The loop cannot end the TCP connection, but another thread that was offered a send must not begin it any more.
+        RecordShutdown(new ConnectionAbortedException("Transport is shutting down."));
         ReleaseApplication(static connection => connection._inputPipe.Reader.CancelPendingRead());
     }
 
@@ -960,6 +962,9 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
                     // Only the ring can wait until the socket takes more.
                     if (socketFull || !TrySendDirectly(length, gather))
                     {
+                        // Offering it in vain may have taken a moment.
+                        if (IsShutDown)
+                            break;
                         while (!(gather ? TrySubmitPreparedSendMsg(length) : TrySubmitPreparedSend(length)) && !IsShutDown)
                         {
                             await WaitForSqSpace().ConfigureAwait(false);
