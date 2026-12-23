@@ -131,6 +131,7 @@ Build the pinned `wrk2` revision:
 git clone https://github.com/giltene/wrk2.git
 cd wrk2
 git checkout 44a94c17d8e6a0bac8559b53da76848e430cb7a7
+git apply /path/to/this/repository/benchmarks/wrk2-many-connections.patch
 make -j
 sudo install -m 0755 wrk /usr/local/bin/wrk2
 ```

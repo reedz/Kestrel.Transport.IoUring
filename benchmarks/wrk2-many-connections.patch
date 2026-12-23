@@ -1,8 +1,33 @@
 diff --git a/src/wrk.c b/src/wrk.c
-index 1049f0b..e06d257 100644
+index 1049f0b..08a5f0c 100644
 --- a/src/wrk.c
 +++ b/src/wrk.c
-@@ -265,6 +265,12 @@ void *thread_main(void *arg) {
+@@ -179,11 +179,16 @@ int main(int argc, char **argv) {
+     }
+ 
+     uint64_t runtime_us = time_us() - start;
++    uint64_t recorded = 0, recorded_us = 0; // after the calibration, as the latencies
+ 
+     for (uint64_t i = 0; i < cfg.threads; i++) {
+         thread *t = &threads[i];
+         complete += t->complete;
+         bytes    += t->bytes;
++        if (t->calibrated_at) {
++            recorded += t->complete - t->complete_when_calibrated;
++            recorded_us += start + runtime_us - t->calibrated_at;
++        }
+ 
+         errors.connect += t->errors.connect;
+         errors.read    += t->errors.read;
+@@ -226,6 +231,7 @@ int main(int argc, char **argv) {
+ 
+     printf("  %"PRIu64" requests in %s, %sB read\n",
+             complete, runtime_msg, format_binary(bytes));
++    printf("Recorded: %"PRIu64" in %.3fs\n", recorded, recorded_us / 1000000.0 / cfg.threads);
+     if (errors.connect || errors.read || errors.write || errors.timeout) {
+         printf("  Socket errors: connect %d, read %d, write %d, timeout %d\n",
+                errors.connect, errors.read, errors.write, errors.timeout);
+@@ -265,6 +271,12 @@ void *thread_main(void *arg) {
  
      double throughput = (thread->throughput / 1000000.0) / thread->connections;
  
@@ -15,7 +40,7 @@ index 1049f0b..e06d257 100644
      connection *c = thread->cs;
  
      for (uint64_t i = 0; i < thread->connections; i++, c++) {
-@@ -276,12 +282,11 @@ void *thread_main(void *arg) {
+@@ -276,12 +288,11 @@ void *thread_main(void *arg) {
          c->catch_up_throughput = throughput * 2;
          c->complete   = 0;
          c->caught_up  = true;
@@ -31,7 +56,17 @@ index 1049f0b..e06d257 100644
  
      aeCreateTimeEvent(loop, calibrate_delay, calibrate, thread, NULL);
      aeCreateTimeEvent(loop, timeout_delay, check_timeouts, thread, NULL);
-@@ -376,7 +381,7 @@ static int check_timeouts(aeEventLoop *loop, long long id, void *data) {
+@@ -365,6 +376,9 @@ static int calibrate(aeEventLoop *loop, long long id, void *data) {
+ 
+     aeCreateTimeEvent(loop, thread->interval, sample_rate, thread, NULL);
+ 
++    thread->calibrated_at = time_us();
++    thread->complete_when_calibrated = thread->complete;
++
+     return AE_NOMORE;
+ }
+ 
+@@ -376,7 +390,7 @@ static int check_timeouts(aeEventLoop *loop, long long id, void *data) {
      uint64_t maxAge = now - (cfg.timeout * 1000);
  
      for (uint64_t i = 0; i < thread->connections; i++, c++) {
@@ -40,3 +75,16 @@ index 1049f0b..e06d257 100644
              thread->errors.timeout++;
          }
      }
+diff --git a/src/wrk.h b/src/wrk.h
+index 202a4c3..1ccdc92 100644
+--- a/src/wrk.h
++++ b/src/wrk.h
+@@ -32,6 +32,8 @@ typedef struct {
+     uint64_t connections;
+     int interval;
+     uint64_t stop_at;
++    uint64_t calibrated_at;
++    uint64_t complete_when_calibrated;
+     uint64_t complete;
+     uint64_t requests;
+     uint64_t bytes;

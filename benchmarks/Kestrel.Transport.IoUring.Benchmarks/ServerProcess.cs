@@ -50,7 +50,7 @@ internal sealed class ServerProcess : IDisposable
         // process comes first, because a server that never becomes ready has to be ended as well.
         string root = Environment.GetEnvironmentVariable("DOTNET_ROOT") ?? throw new InvalidOperationException("DOTNET_ROOT is not set.");
         string script = $"ulimit -n 65536 || exit 9; echo $$; " +
-            $"(sleep {lifetime.TotalSeconds:F0}; kill -KILL $$) < /dev/null > /dev/null 2>&1 & " +
+            $"(sleep {lifetime.TotalSeconds:F0}; grep -q {assembly} /proc/$$/cmdline && kill -KILL $$) < /dev/null > /dev/null 2>&1 & " +
             $"export DOTNET_ROOT={root} PATH={root}:$PATH; exec {string.Join(' ', command)}";
         var server = new ServerProcess(Run([.. Ssh(host), script]), host);
         string? id = await server.Output.ReadLineAsync().WaitAsync(s_patience);
@@ -122,8 +122,17 @@ internal sealed class ServerProcess : IDisposable
     private static async Task<string> ReadAsync(string[] command)
     {
         using Process process = Run(command);
-        string output = await process.StandardOutput.ReadToEndAsync().WaitAsync(s_patience);
-        await process.WaitForExitAsync().WaitAsync(s_patience);
+        string output;
+        try
+        {
+            output = await process.StandardOutput.ReadToEndAsync().WaitAsync(s_patience);
+            await process.WaitForExitAsync().WaitAsync(s_patience);
+        }
+        catch (TimeoutException)
+        {
+            process.Kill();
+            throw;
+        }
         return process.ExitCode == 0 ? output
             : throw new InvalidOperationException($"'{string.Join(' ', command)}' ended with exit code {process.ExitCode}");
     }

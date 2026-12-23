@@ -259,7 +259,7 @@ public static partial class Compare
                 Console.WriteLine($"{title,-20} p50 {Medians(static s => s.P50Ms, "F2")} ms; p99 {Medians(static s => s.P99Ms, "F2")} ms, {p99.Ratio:F2} [{p99.Lower:F2}, {p99.Upper:F2}]; " +
                     $"p99.9 {Medians(static s => s.P999Ms, "F2")} ms; CPU/request {cpu.Ratio:F2} [{cpu.Lower:F2}, {cpu.Upper:F2}]; " +
                     $"cores {Medians(static s => s.ServerCores, "F2")} / {Medians(static s => s.MachineCores, "F2")}; RSS {Medians(static s => s.RssMb, "F0")} MB, TCP {Medians(static s => s.TcpMb, "F0")} MB " +
-                    $"with {Medians(static s => s.Connections, "F0")} connections; stolen {samples.Max(static s => s.StolenCores):F2} cores at most  {verdict}");
+                    $"with {Medians(static s => s.Connections, "F0")} sockets on the machine; stolen {samples.Max(static s => s.StolenCores):F2} cores at most  {verdict}");
             }
         }
         Console.WriteLine(anyFail ? "RESULT: FAIL" : allPass ? "RESULT: PASS" : "RESULT: INCONCLUSIVE");
@@ -307,6 +307,11 @@ public static partial class Compare
                     TimeSpan wait = TimeSpan.FromSeconds(second) - Stopwatch.GetElapsedTime(started);
                     if (wait > TimeSpan.Zero)
                         await Task.WhenAny(load, Task.Delay(wait));
+                    if (load.IsCompleted)
+                    {
+                        await load;
+                        throw new InvalidOperationException("the load generator ended early");
+                    }
                     return await process.UsageAsync();
                 }
 
@@ -314,10 +319,11 @@ public static partial class Compare
                 ServerProcess.Usage before = await UsageAtAsync(rate == null ? 1 : opening + 10), after = await UsageAtAsync(seconds - 1);
                 (string text, TimeSpan clientCpu) = await load;
                 double elapsed = Stopwatch.GetElapsedTime(started).TotalSeconds, observed = after.Clock - before.Clock;
-                double requests = double.Parse(RequestsRegex().Match(text).Groups[1].Value, CultureInfo.InvariantCulture);
-                // While they are opened, half of the connections are missing on average, but each sends its first request at once.
+                Match recorded = RecordedRegex().Match(text);
+                if (rate != null && !recorded.Success)
+                    throw new InvalidOperationException("wrk2 lacks wrk2-many-connections.patch");
                 double rps = rate == null ? double.Parse(RpsRegex().Match(text).Groups[1].Value, CultureInfo.InvariantCulture)
-                    : (requests - workload.Connections / 2.0) / (seconds - opening / 2);
+                    : double.Parse(recorded.Groups[1].Value, CultureInfo.InvariantCulture) / double.Parse(recorded.Groups[2].Value, CultureInfo.InvariantCulture);
                 double serverCores = (after.CpuSeconds - before.CpuSeconds) / observed;
                 return new(pair, arm, workload.Name, rps, Percentile(text, "50"), Percentile(text, "99"), serverCores / rps * 1e6, serverCores,
                     clientCpu.TotalSeconds / elapsed, after.RssMb, CountErrors(text), server, Failure: null, rate == null ? 0 : Percentile(text, "99.9"),
@@ -438,8 +444,8 @@ public static partial class Compare
     [GeneratedRegex(@"Requests/sec:\s+([\d.]+)")]
     private static partial Regex RpsRegex();
 
-    [GeneratedRegex(@"(\d+) requests in")]
-    private static partial Regex RequestsRegex();
+    [GeneratedRegex(@"Recorded: (\d+) in ([\d.]+)s")]
+    private static partial Regex RecordedRegex();
 
     [GeneratedRegex(@"(?:connect|read|write|timeout|Non-2xx or 3xx responses:) (\d+)")]
     private static partial Regex ErrorsRegex();
