@@ -20,7 +20,8 @@ latency. Latency is the 99th percentile with both at the same rate, 70% of what 
 mean that single runs had outliers, of either transport.
 
 Measured with commit d5a9d50 or, where that made no difference to the code that runs, shortly before (5488130: .NET 11, all but
-large-64 and huge-32, and on four processors tls-large-32).
+large-64 and huge-32, and on four processors tls-large-32; an uncommitted build between the two: .NET 10 on one processor, and the longest
+waits with 1 MB responses).
 
 ## One processor
 
