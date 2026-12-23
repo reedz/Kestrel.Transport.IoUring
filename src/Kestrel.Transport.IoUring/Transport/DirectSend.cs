@@ -74,8 +74,10 @@ internal sealed class DirectSends(Ring ring, IoUringPipeScheduler scheduler, int
     }
 
     /// <summary>
-    /// Once in each pass of the loop. If the ring is about to wait, or has been busy for long, it does what no other thread has begun. True
-    /// if there was something.
+    /// Once in each pass of the loop. If the ring is about to wait, or has been busy for long, it does what no other thread has begun, but
+    /// stops once it has <c>limit</c> bytes (the last send may exceed that). It used to take everything back: if that was much, it was busy
+    /// for so long that it had to do most of the next sends as well, and fell behind by up to half a second. True if there was something,
+    /// and then there may be more.
     /// </summary>
     internal bool TakeBack(bool idle)
     {
@@ -91,8 +93,10 @@ internal sealed class DirectSends(Ring ring, IoUringPipeScheduler scheduler, int
 
         _passes = 0;
         int before = _open.Count;
-        for (int i = before - 1; i >= 0; i--)
-            _open[i].TryTakeBack();
+        long taken = 0;
+        // Newer ones first, roughly; the ThreadPool begins with the oldest.
+        for (int i = before - 1; i >= 0 && (limit == 0 || taken < limit); i--)
+            taken += _open[i].TryTakeBack();
         return _open.Count != before;
     }
 }
@@ -108,7 +112,8 @@ internal sealed unsafe class DirectSend(IoUringConnection connection, int socket
 
     private int _state;
     private void* _data;
-    private int _length; // negative: _data is a struct msghdr
+    private int _length;
+    private bool _isMessage; // _data is a struct msghdr
     private int _result;
 
     /// <summary>Its place among the open sends of the ring.</summary>
@@ -125,11 +130,12 @@ internal sealed unsafe class DirectSend(IoUringConnection connection, int socket
     internal bool IsOpen => Volatile.Read(ref _state) != Idle;
 
     /// <summary>Ring's thread. False: the ring has to send it.</summary>
-    internal bool TryOffer(void* data, int length)
+    internal bool TryOffer(void* data, int length, bool isMessage)
     {
         sends.Add(this);
         _data = data;
         _length = length;
+        _isMessage = isMessage;
         Volatile.Write(ref _state, Offered);
         sends.OnQueueing(); // should queueing itself fail, there is room for one less from now on
         try
@@ -150,11 +156,16 @@ internal sealed unsafe class DirectSend(IoUringConnection connection, int socket
         }
     }
 
-    /// <summary>Ring's thread: if no other thread has begun, the connection goes on as if the socket had been full.</summary>
-    internal void TryTakeBack()
+    /// <summary>
+    /// Ring's thread: if no other thread has begun, the connection goes on as if the socket had been full. Returns how many bytes that are.
+    /// </summary>
+    internal int TryTakeBack()
     {
-        if (Interlocked.CompareExchange(ref _state, Idle, Offered) == Offered)
-            End(-IoUringConstants.EAGAIN);
+        if (Interlocked.CompareExchange(ref _state, Idle, Offered) != Offered)
+            return 0;
+        int length = _length; // the connection may offer its next send
+        End(-IoUringConstants.EAGAIN);
+        return length;
     }
 
     void IThreadPoolWorkItem.Execute()
@@ -168,7 +179,7 @@ internal sealed unsafe class DirectSend(IoUringConnection connection, int socket
         {
             SendingForTests?.Invoke();
             // The ring may be stuck and unable to apply an abort, but nothing may be sent after one.
-            _result = connection.IsShutDown ? -IoUringConstants.EAGAIN : Libc.SendWithoutWaiting(socketFd, _data, _length);
+            _result = connection.IsShutDown ? -IoUringConstants.EAGAIN : Libc.SendWithoutWaiting(socketFd, _data, _isMessage ? -1 : _length);
         }
         catch (Exception)
         {

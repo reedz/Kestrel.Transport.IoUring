@@ -755,8 +755,13 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                         // Completions that found the queue full have to be fetched, even while there are always newer ones to handle.
                         if (_ring.HasUnsubmittedSqes || _ring.HasNodropOverflowBacklog)
                             _ring.Submit();
-                        if (_directSends!.TakeBack(idle: !_ring.TryPeekCompletion(out _)))
+                        // A part at a time, but the ring must not wait while there are sends that nobody has begun.
+                        for (bool idle = !_ring.TryPeekCompletion(out _); _directSends!.TakeBack(idle); idle = true)
+                        {
                             _ring.Submit();
+                            if (_ring.TryPeekCompletion(out _))
+                                break;
+                        }
                         if (!_ring.TryPeekCompletion(out _))
                             WaitForCompletions();
                         ProcessCompletions();

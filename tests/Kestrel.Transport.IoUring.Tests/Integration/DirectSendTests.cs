@@ -227,7 +227,7 @@ public class DirectSendTests
         {
             sends.ShouldOffer(100_000).Should().BeFalse();
             sends.ShouldOffer(100_001).Should().BeTrue();
-            send.TryOffer(null, 0).Should().BeTrue();
+            send.TryOffer(null, 0, isMessage: false).Should().BeTrue();
         }
         finally
         {
@@ -245,6 +245,36 @@ public class DirectSendTests
     }
 
     [Fact]
+    public unsafe void IdleRing_StopsTakingBackAtItsLimit_AndBeginsWithTheNewest()
+    {
+        if (!Ring.IsSupported) return;
+
+        using var ring = new Ring(8);
+        var scheduler = new IoUringPipeScheduler(static () => { });
+        var sends = new DirectSends(ring, scheduler, limit: 500_000);
+        DirectSend[] offered = [.. Enumerable.Range(0, 5).Select(_ =>
+            new DirectSend(Unit.ReceiveBackpressureTests.CreateConnection(ring, scheduler: scheduler), socketFd: -1, sends))];
+        DirectSend.QueueForTests = static _ => { };
+        try
+        {
+            foreach (DirectSend send in offered)
+                send.TryOffer(null, 250_000, isMessage: false).Should().BeTrue();
+        }
+        finally
+        {
+            DirectSend.QueueForTests = null;
+        }
+
+        sends.TakeBack(idle: true).Should().BeTrue();
+        offered.Select(static send => send.IsOpen).Should().Equal(true, true, true, false, false);
+        sends.TakeBack(idle: true).Should().BeTrue();
+        offered.Select(static send => send.IsOpen).Should().Equal(true, false, false, false, false);
+        sends.TakeBack(idle: true).Should().BeTrue();
+        sends.TakeBack(idle: true).Should().BeFalse("nothing is left");
+        ring.DirectSends.Should().Be(0);
+    }
+
+    [Fact]
     public unsafe void SendsThatFinishedTogether_DoNotKeepEachOtherInMemory()
     {
         if (!Ring.IsSupported) return;
@@ -258,7 +288,7 @@ public class DirectSendTests
         try
         {
             foreach (DirectSend send in finished)
-                send.TryOffer(null, 0).Should().BeTrue();
+                send.TryOffer(null, 0, isMessage: false).Should().BeTrue();
         }
         finally
         {
@@ -293,9 +323,9 @@ public class DirectSendTests
         {
             fixed (byte* first = "first"u8, second = "second"u8)
             {
-                send.TryOffer(first, 5).Should().BeTrue();
+                send.TryOffer(first, 5, isMessage: false).Should().BeTrue();
                 sends.TakeBack(idle: true).Should().BeTrue();
-                send.TryOffer(second, 6).Should().BeTrue();
+                send.TryOffer(second, 6, isMessage: false).Should().BeTrue();
                 items.Should().HaveCount(2);
 
                 items[0].Execute(); // was queued for the first

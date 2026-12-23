@@ -25,13 +25,15 @@ public class LargeResponseTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(118_047)]       // a typical static page, about 29 pipe segments
-    [InlineData(1_000_003)]     // odd size, spans hundreds of pipe segments
-    [InlineData(8 * 1024 * 1024)]
-    public async Task Response_IsDeliveredByteForByte(int length)
+    [InlineData(118_047, false)]       // a typical static page, about 29 pipe segments
+    [InlineData(1_000_003, false)]     // odd size, spans hundreds of pipe segments
+    [InlineData(1_000_003, true)]      // as on one processor
+    [InlineData(8 * 1024 * 1024, false)]
+    [InlineData(8 * 1024 * 1024, true)]
+    public async Task Response_IsDeliveredByteForByte(int length, bool ringSendsEverything)
     {
         byte[] payload = RandomBytes(length, seed: length);
-        await using var app = BuildApp(null, a => a.MapGet("/big", () => Results.Bytes(payload)));
+        await using var app = BuildApp(ringSendsEverything ? o => o.DirectSendLimit = int.MaxValue : null, a => a.MapGet("/big", () => Results.Bytes(payload)));
         await app.StartAsync();
         using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
 
@@ -57,13 +59,15 @@ public class LargeResponseTests(ITestOutputHelper output)
         results.Should().OnlyContain(r => SHA256.HashData(r).SequenceEqual(expectedHash));
     }
 
-    [Fact]
-    public async Task SlowReader_WithTinyReceiveBuffer_ReceivesEveryByteInOrder()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SlowReader_WithTinyReceiveBuffer_ReceivesEveryByteInOrder(bool ringSendsEverything)
     {
         // A small receive window makes the kernel accept only part of each send, exercising the
         // partial-send resubmission path with a multi-segment response.
         byte[] payload = RandomBytes(4 * 1024 * 1024, seed: 99);
-        await using var app = BuildApp(null, a => a.MapGet("/big", () => Results.Bytes(payload)));
+        await using var app = BuildApp(ringSendsEverything ? o => o.DirectSendLimit = int.MaxValue : null, a => a.MapGet("/big", () => Results.Bytes(payload)));
         await app.StartAsync();
 
         using Socket socket = new(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)

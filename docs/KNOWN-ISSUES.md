@@ -88,8 +88,9 @@ probe showed it; otherwise it was established by independent source reviews.
   so few there is little to handle in batches. At the same request rate, the 99th percentile of the latency was 16% lower with
   io_uring without TLS and 26% higher with it. On one processor, and with 64 connections or more, io_uring is ahead.
 * **Large responses at high load:** a ring sends on one thread, and that is work for a whole processor at about 20 Gbit/s. What exceeds
-  512 KB per pass is therefore sent by ThreadPool threads, as all responses are with SocketTransport, unless there is only one processor.
-  Before that, a ring that fell behind needed up to half a second to catch up.
+  512 KB per pass is therefore offered to ThreadPool threads, which send all responses with SocketTransport, unless there is only one
+  processor. A ring that has nothing else to do takes back what no thread has begun, but only 512 KB at a time. Without either of the two,
+  a ring that fell behind needed up to half a second to catch up.
 * **4,000 connections on one ring, on the 2 vCPU VM:** about 1 run in 10 of 30 s had requests waiting over 2 s. The cause was never
   found. On a machine where server and load generator have their own cores it did not happen: 64 runs of the current code and 32 of
   the one the problem was seen with had no error, and no request took longer than 0.21 s.

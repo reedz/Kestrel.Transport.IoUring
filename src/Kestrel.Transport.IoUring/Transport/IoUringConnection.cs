@@ -854,7 +854,7 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
             return false;
 
         _directSend ??= new DirectSend(this, _socketFd, _directSends);
-        if (!(gather ? _directSend.TryOffer((void*)_gatherBlockPtr, -1) : _directSend.TryOffer(_sendHandle.Pointer, length)))
+        if (!_directSend.TryOffer(gather ? (void*)_gatherBlockPtr : _sendHandle.Pointer, length, isMessage: gather))
             return false;
         HasSendInFlight = true;
         return true;
@@ -865,9 +865,11 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
 
     private MemoryHandle _sendHandle;
 
-    // Gather send: one SENDMSG covers up to MaxGatherSegments pipe segments. A 118 KB static file arrives as
+    // Gather send: one SENDMSG covers many pipe segments. A 118 KB static file arrives as
     // ~29 segments of 4 KB; sending them one SEND + CQE at a time costs ~29 IO-loop round trips per response.
-    private const int MaxGatherSegments = 64;
+    private const int GatherSegments = 64;
+    // 1 MB at once instead of 256 KB took about 15% less CPU for responses of that size. Few connections need it, so the array grows.
+    private const int MaxGatherSegments = 256;
     private const int MsgHdrSize = 56; // sizeof(struct msghdr) on 64-bit Linux
     private byte[]? _gatherBlock;      // pinned: msghdr followed by the iovec array
     private nint _gatherBlockPtr;
@@ -1042,26 +1044,29 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     private unsafe int PrepareGather(in ReadOnlySequence<byte> remaining)
     {
         if (_gatherBlock == null)
-        {
-            _gatherBlock = GC.AllocateArray<byte>(
-                MsgHdrSize + MaxGatherSegments * sizeof(IoUringIoVec),
-                pinned: true);
-            fixed (byte* pointer = _gatherBlock)
-                _gatherBlockPtr = (nint)pointer;
-        }
+            AllocateGatherBlock(GatherSegments);
 
         // Before the first pin: whatever fails after one has to find it there.
-        _gatherPins ??= new List<MemoryHandle>(MaxGatherSegments);
-        byte* block = (byte*)_gatherBlockPtr;
-        var iov = (IoUringIoVec*)(block + MsgHdrSize);
+        _gatherPins ??= new List<MemoryHandle>(GatherSegments);
+        var iov = (IoUringIoVec*)(_gatherBlockPtr + MsgHdrSize);
+        int capacity = (_gatherBlock!.Length - MsgHdrSize) / sizeof(IoUringIoVec);
         int count = 0;
         long total = 0;
         foreach (ReadOnlyMemory<byte> segment in remaining)
         {
             if (segment.IsEmpty)
                 continue;
-            if (count == MaxGatherSegments)
-                break;
+            if (count == capacity)
+            {
+                if (count == MaxGatherSegments)
+                    break;
+                // Nothing is in flight, so the kernel does not use the old block.
+                var filled = new ReadOnlySpan<byte>(_gatherBlock, 0, MsgHdrSize + capacity * sizeof(IoUringIoVec));
+                AllocateGatherBlock(capacity = MaxGatherSegments);
+                _gatherPins.EnsureCapacity(MaxGatherSegments); // a pin must not fail to get in
+                filled.CopyTo(_gatherBlock);
+                iov = (IoUringIoVec*)(_gatherBlockPtr + MsgHdrSize);
+            }
 
             MemoryHandle pin = segment.Pin();
             _gatherPins.Add(pin);
@@ -1072,10 +1077,19 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
         }
 
         // struct msghdr: name, namelen, iov, iovlen, control, controllen, flags (only iov/iovlen are used).
+        byte* block = (byte*)_gatherBlockPtr;
         new Span<byte>(block, MsgHdrSize).Clear();
         *(IoUringIoVec**)(block + 16) = iov;
         *(nuint*)(block + 24) = (nuint)count;
         return (int)Math.Min(total, int.MaxValue);
+    }
+
+    private unsafe void AllocateGatherBlock(int segments)
+    {
+        byte[] block = GC.AllocateArray<byte>(MsgHdrSize + segments * sizeof(IoUringIoVec), pinned: true);
+        fixed (byte* pointer = block)
+            _gatherBlockPtr = (nint)pointer;
+        _gatherBlock = block;
     }
 
     /// <summary>
