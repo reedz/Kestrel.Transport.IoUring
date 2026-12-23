@@ -18,6 +18,7 @@ internal sealed class ListenerEventFdWakeState
     private int _state;
     private TaskCompletionSource<bool>? _closeCompletion;
     private TaskCompletionSource<bool>? _writersDrained;
+    private static readonly TimeSpan RecheckInterval = TimeSpan.FromMilliseconds(100);
 
     internal void Wake<TAdapter>(ref TAdapter adapter)
         where TAdapter : struct, IEventFdWakeAdapter<TAdapter>
@@ -126,7 +127,7 @@ internal sealed class ListenerEventFdWakeState
         }
     }
 
-    private static async Task CloseAfterWritersDrainAsync<TAdapter>(
+    private async Task CloseAfterWritersDrainAsync<TAdapter>(
         Task writersDrained,
         TAdapter adapter,
         TaskCompletionSource<bool> closeCompletion)
@@ -134,7 +135,12 @@ internal sealed class ListenerEventFdWakeState
     {
         try
         {
-            await writersDrained.ConfigureAwait(false);
+            // A writer needs microseconds. Looking again covers one that could not queue the continuation for lack of memory.
+            while ((Volatile.Read(ref _state) & WriterCountMask) != 0)
+            {
+                try { await writersDrained.WaitAsync(RecheckInterval).ConfigureAwait(false); }
+                catch (TimeoutException) { }
+            }
             await TAdapter.CloseAsync(ref adapter).ConfigureAwait(false);
             closeCompletion.TrySetResult(true);
         }
