@@ -27,8 +27,8 @@ A Linux `io_uring` transport for ASP.NET Core Kestrel. It is registered as an
 - Linux 6.0+ for the default receive path (multishot receive with provided buffer rings).
 - Linux 5.10-5.19 works through automatic single-shot receive, which is slower and not covered by CI.
   Older kernels, and environments whose io_uring does not implement the opcodes the transport needs (checked with
-  `IORING_REGISTER_PROBE`, for example gVisor's experimental support), use SocketTransport. Only Linux 6.17 and 7.0
-  have been tested.
+  `IORING_REGISTER_PROBE`, for example gVisor's experimental support), use SocketTransport. Developed and
+  tested on Linux 6.17 and 7.0; the test suite also passed on 5.10, 5.15, 6.1, 6.6, 6.12 and 6.14 in virtual machines.
 - .NET 10 or later.
 
 Containers or hosts that block `io_uring_setup` through seccomp,
@@ -164,17 +164,19 @@ occupant has completed.
 
 ## Performance
 
-The reproducible two-phase benchmark compares maximum RPS/RPS-per-server-CPU
-with Linux SocketTransport (epoll), then compares p99 at the same offered rate.
-On the repository's 2-CPU Linux witness host, the current matrix produced:
+Compared with Kestrel's SocketTransport on the same runtime, on a 16-core AMD server with the load generator on cores of its own:
 
-- **60,783 vs 47,091 median RPS** (+29%).
-- **89,809 vs 65,441 median RPS/server-CPU** (+37%).
-- Lower matched-load p99 in every matrix cell at an equal sustainable offered rate.
-- **Zero request errors**.
+| | Requests per second |
+|---|---|
+| One processor, small requests | 1.6-1.7x |
+| One processor, large responses, TLS, uploads, new connections | 1.1-1.8x |
+| Four processors, 64 connections, small requests | 1.2x |
+| Four processors, large responses | 1.0x |
+| Four processors, 16 connections | **0.84x** (plaintext), **0.93x** (TLS) |
 
-See [BENCHMARKS.md](BENCHMARKS.md) for prerequisites, raw methodology, per-cell
-results, and the exact command.
+So it helps most where the processor is the limit, for example in small containers. With few connections on several processors
+SocketTransport is faster. These numbers are from builds shortly before 3.0.0; [BENCHMARKS.md](BENCHMARKS.md) has every workload, the
+latencies, what is not measured yet, and how to run the comparison on your own hardware, which is worth more than any of this.
 
 ## More documentation
 

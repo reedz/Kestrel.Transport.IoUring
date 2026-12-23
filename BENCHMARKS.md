@@ -1,150 +1,89 @@
-# Benchmark methodology and results
+# Benchmarks
 
-## Gate
+Kestrel with this transport ("io_uring") against Kestrel with its own SocketTransport ("sockets"), on the same runtime, with the defaults
+of both. The tool is in `benchmarks/`; how it works and how to run it is [below](#run).
 
-The benchmark has two independent phases:
+**In short:** on one processor io_uring answered more requests in every workload measured, 1.6-1.7x with small ones. On four processors it
+was ahead with 64 connections (1.2x with small requests), about equal with large responses, and **behind with only 16 connections**
+(0.84x plaintext, 0.93x TLS).
 
-1. **Maximum throughput:** regular `wrk` measures RPS while the harness measures
-   server-process CPU. The gate requires higher matrix-median RPS and RPS/CPU
-   than Kestrel SocketTransport (Linux epoll).
-2. **Matched-load latency:** `wrk2` offers the same fixed 2,400 RPS to both
-   transports and records an HdrHistogram. The gate requires io_uring's
-   p99 to be no worse in every cell. Each transport must sustain at least 90%
-   of the offered rate.
+> **These tables are older than the current code.** Each names its commit. Not measured yet: ThreadPool threads that help a ring with large
+> responses (f09ef33 and later), with more than one ring; and .NET 10 on several processors.
 
-Both phases require zero socket, timeout, and non-2xx errors. Each cell uses one
-discarded warmup and five measured trials. Transport order alternates by trial.
-The native load generator and server are pinned to separate CPUs.
+Machine: Azure F16as_v6 (AMD EPYC, 16 cores without SMT), Ubuntu, Linux 7.0, server and load generator on separate cores of the same L3
+cache, loopback. A network card adds costs that are the same for both, so expect smaller ratios behind one.
 
-## Witness environment
+Workloads: the number is the number of connections. `large` is a response of 118 KB, `huge` 1 MB, `upload` a request of 64 KB, `churn` a
+new connection for each request, `compute` a request that keeps the processor busy for about a millisecond.
 
-- Ubuntu 24.04, Linux 6.17
-- .NET SDK/runtime 10.0.108/10.0.8
-- AMD EPYC 9V74, two available CPUs; one assigned to the server and one to the load generator
-- CPU governor unavailable in the virtualized witness environment
-- Repository base `473fd53` plus the reviewed v2.3.0 working tree
-- `RingSize=1024`, `BufferRingSize=1024`, one ring
-- `wrk` 4.1.0
-- `wrk2` commit `44a94c17d8e6a0bac8559b53da76848e430cb7a7`
+Ratios are io_uring / sockets, the geometric mean of 5 pairs (3 for churn-64 on four processors and for commit 655284c) with one-sided 95% bounds; above 1 is better for requests, below 1 for CPU and latency.
+Latency is the 99th percentile with both at the same rate, 70% of what the slower one reached.
 
-## Final results
+## One processor
 
-Maximum-throughput medians:
+Commit 17954c6, one core for the server, three for the load generator, one ring.
 
-| Scenario | Connections | Socket RPS | io_uring RPS | Socket RPS/CPU | io_uring RPS/CPU |
+### .NET 11.0.1
+
+| Workload | Sockets, req/s | io_uring, req/s | Ratio [95% bounds] | CPU per request | p99 at equal load |
 |---|---:|---:|---:|---:|---:|
-| persistent | 16 | 31,795 | 38,101 | 57,263 | 91,344 |
-| persistent | 64 | 43,462 | 52,667 | 65,565 | 91,808 |
-| persistent | 128 | 48,492 | 54,686 | 68,424 | 89,476 |
-| persistent | 256 | 53,583 | 65,826 | 69,449 | 87,379 |
-| pooled | 16 | 47,276 | 72,726 | 59,920 | 99,334 |
-| pooled | 64 | 47,463 | 71,784 | 66,382 | 91,584 |
-| pooled | 128 | 55,831 | 69,749 | 69,922 | 88,866 |
-| connection churn | 64 | 11,926 | 12,428 | 15,371 | 15,946 |
+| plaintext-16 | 71,886 | 116,568 | 1.63x [1.61, 1.64] | 0.62x | 0.84x [0.83, 0.85] |
+| plaintext-64 | 69,936 | 116,573 | 1.68x [1.65, 1.71] | 0.59x | 0.83x [0.77, 0.91] |
+| plaintext-256 | 67,890 | 110,241 | 1.62x [1.60, 1.64] | 0.62x | sockets did not sustain it |
+| json-64 | 67,850 | 113,134 | 1.67x [1.64, 1.71] | 0.60x | 0.85x [0.78, 0.93] |
+| async-64 | 69,003 | 117,541 | 1.70x [1.68, 1.72] | 0.59x | 0.87x [0.84, 0.91] |
+| churn-64 | 13,280 | 16,299 | 1.22x [1.19, 1.26] | 0.82x | 0.14x [0.01, 2.55] |
+| upload-32 | 19,655 | 21,272 | 1.08x [1.06, 1.09] | 0.93x | 0.96x [0.94, 0.98] |
+| large-64 | 18,960 | 23,292 | 1.23x [1.22, 1.24] | 0.81x | 0.85x [0.76, 0.96] |
+| tls-16 | 58,002 | 83,190 | 1.44x [1.42, 1.45] | 0.70x | 0.86x [0.85, 0.86] |
+| tls-64 | 55,113 | 82,457 | 1.49x [1.47, 1.51] | 0.67x | iouring did not sustain it |
+| tls-large-32 | 8,915 | 10,808 | 1.24x [1.21, 1.28] | 0.80x | 0.90x [0.85, 0.95] |
+| compute-32 | 822 | 826 | 1.00x [1.00, 1.01] | 0.99x | 0.93x [0.92, 0.94] |
+| **Geometric mean** | | | **1.39x** | | |
 
-Matched-load p99 medians at 2,400 offered RPS:
+* Uploads and small requests were changed after this. With commit 0047da5 on .NET 11: plaintext-16 1.65x, plaintext-64 1.67x, plaintext-256
+  1.61x, json-64 1.65x.
+* "Did not sustain it": one of the two did not reach 98% of the rate in at least one run, so the latencies cannot be compared.
 
-| Scenario | Connections | Socket p99 | io_uring p99 |
-|---|---:|---:|---:|
-| persistent | 16 | 9.41 ms | 6.86 ms |
-| persistent | 64 | 8.88 ms | 6.17 ms |
-| persistent | 128 | 7.93 ms | 5.87 ms |
-| persistent | 256 | 8.61 ms | 6.61 ms |
-| pooled | 16 | 8.29 ms | 6.22 ms |
-| pooled | 64 | 7.40 ms | 6.07 ms |
-| pooled | 128 | 7.22 ms | 6.31 ms |
-| connection churn | 64 | 16.64 ms | 6.29 ms |
+### .NET 10
 
-Matrix medians:
-
-| Metric | SocketTransport | io_uring | Result |
-|---|---:|---:|---:|
-| RPS | 47,091 | 60,783 | io_uring +29% |
-| RPS/server-CPU | 65,441 | 89,809 | io_uring +37% |
-| Matched-load p99 | 8.51 ms | 6.30 ms | io_uring -26% |
-| Errors | 0 | 0 | pass |
-
-Raw CSV and `wrk`/`wrk2` output for this run are retained as session witness
-artifacts rather than committed benchmark products.
-
-## Static file, plaintext and JSON (2 vCPU development VM)
-
-These numbers come from an A/B harness on a **2 vCPU, shared** Azure VM (Linux 6.17,
-.NET 10.0.13), one io_uring ring, server and `wrk` pinned to separate CPUs, 8 s runs, 3 rounds with rotating
-variant order. They validate correctness and relative effects, **not** multi-ring scaling or absolute throughput,
-and spreads between rounds were large (the plaintext rows moved by 40-100%), so only large, consistent effects are
-reported. Variants: `base` is the baseline commit `ff018fb` (before the lifecycle and receive-retry fixes and
-before gather send), `no-gather` is the current tree with gather send reverted, `current` is the current tree.
-
-| Workload | Connections | base | no-gather | current | Sockets |
+| Workload | Sockets, req/s | io_uring, req/s | Ratio [95% bounds] | CPU per request | p99 at equal load |
 |---|---:|---:|---:|---:|---:|
-| JSON (RPS) | 20 | 48.7k | 45.2k | 42.8k | 33.5k |
-| JSON (RPS) | 100 | 47.1k | 45.7k | 44.8k | 34.5k |
-| Static 118 KB (RPS) | 20 | 2.6k | 2.3k | **6.2k** | 6.4k |
-| Static 118 KB (RPS) | 100 | 2.7k | 2.6k | **5.6k** | 6.4k |
-| Static 118 KB (RPS) | 500 | 2.6k | 2.5k | **5.2k** | 4.3k |
+| plaintext-16 | 76,368 | 118,605 | 1.55x [1.53, 1.57] | 0.64x | 0.90x [0.90, 0.91] |
+| plaintext-64 | 73,427 | 126,263 | 1.73x [1.70, 1.76] | 0.58x | 0.86x [0.83, 0.89] |
+| plaintext-256 | 71,066 | 120,151 | 1.69x [1.67, 1.70] | 0.59x | 0.75x [0.72, 0.78] |
+| json-64 | 71,564 | 122,862 | 1.72x [1.71, 1.74] | 0.58x | 0.88x [0.84, 0.92] |
+| async-64 | 73,125 | 126,902 | 1.74x [1.72, 1.75] | 0.58x | 0.86x [0.80, 0.92] |
+| churn-64 | 17,356 | 30,287 | 1.75x [1.68, 1.83] | 0.57x | 0.80x [0.78, 0.82] |
+| upload-32 | 19,973 | 28,816 | 1.44x [1.43, 1.46] | 0.69x | 0.86x [0.82, 0.91] |
+| large-64 | 19,485 | 23,957 | 1.23x [1.22, 1.24] | 0.81x | 0.96x [0.83, 1.10] |
+| tls-16 | 57,025 | 81,889 | 1.43x [1.42, 1.45] | 0.70x | 0.91x [0.90, 0.92] |
+| tls-64 | 55,040 | 83,757 | 1.52x [1.50, 1.54] | 0.66x | 0.94x [0.92, 0.95] |
+| compute-32 | 823 | 828 | 1.01x [1.00, 1.01] | 0.99x | 0.98x [0.97, 0.99] |
+| **Geometric mean** | | | **1.51x** | | |
 
-Server CPU per 1,000 requests (ms, lower is better): static file 361/382 (base/no-gather) vs 146-195 (current) vs
-140-221 (sockets); JSON about 20 (io_uring, all variants) vs 24-28 (sockets).
+* `tls-large-32` is missing for .NET 10.
 
-* **Gather send is kept.** Sending a response that arrives as many pipe segments with one `SENDMSG` instead of one
-  `SEND` plus completion per segment roughly **doubles** the static-file throughput and halves its CPU per request
-  (the `no-gather` variant matches `base`). Single small segments (plaintext, JSON) still use the scratch `SEND`.
-* **Static file versus sockets:** io_uring was behind by about 0-15% at 20-100 connections and ahead by about 20% at
-  500 on this machine. The cause was the pipes' memory pool; with it fixed io_uring is ahead at every connection
-  count (see the follow-up below).
-* **JSON** is consistently 27-30% faster than sockets at 20/100 connections with 18-25% less CPU per request.
-  The earlier small-connection plaintext figures are too noisy on this VM to quote.
-* **Sustained 90 s gates** (1 run, one ring, no errors of any kind): plaintext at 4,000
-  connections 37.9k (io_uring) vs 27.5k (sockets) RPS; static file at 1,000 connections 5.1k vs 5.8k. 4,000
-  connections is the case that produced an ENOBUFS storm (27k-89k completions per second with thousands of client
-  timeouts) before the receive-retry rewrite; it now completes with zero errors. Rerun on the final tree
-  (`e392f35`, all without errors): plaintext at 4,000 connections 39.6k (io_uring) vs 41.1k (sockets)
-  on one ring and 48.3k vs 39.6k with `rings=auto` (two rings here); static file at 1,000 connections 7.7k vs 7.7k.
-  Single runs on a shared VM: treat these as gates, not comparisons. Repeated 30 s runs later showed
-  that this gate is borderline on this machine: even the build from before this work had a few requests waiting
-  over 2 s (wrk timeouts) in about 1 run in 10 (2 of 15),
-  and a change to when the IO loop submits mid-batch raised that to about 4 in 10 until it was narrowed again (in
-  randomized comparisons with one binary: the final condition 1 of 8, the original 1 of 15, the broad one 5 of 15;
-  with each completion pass also limited to one queue's worth, 0 of 8 against 1 of 8 without the limit, at the same
-  throughput). The pipe memory pool made no difference there (4 of 8 runs either way).
-* Not measured here: multi-ring scaling (two rings on two CPUs only show the multi-ring path works), TLS/HTTP2, any
-  machine with more than 2 CPUs.
+## Four processors
 
-### Follow-up: the static-file gap and its fix (pipe memory pool)
+.NET 11.0.1, four cores for the server, four for the load generator, three rings (the default there).
 
-Same VM, one ring, a fresh server process per run on CPU 0 and `wrk -t1` on CPU 1, 3 s warm-up then 6 s measured,
-5 rounds with every (variant, workload) pair in shuffled order per round. `pool` is the current tree, `before` the
-same tree without the change below, `sockets` Kestrel's socket transport. ± is a 95% Student-t interval (n = 5);
-CPU is server CPU per 1,000 requests. No run had an error.
+| Workload | Commit | Sockets, req/s | io_uring, req/s | Ratio [95% bounds] | CPU per request |
+|---|---|---:|---:|---:|---:|
+| plaintext-16 | 0047da5 | 326,527 | 273,726 | **0.84x** [0.82, 0.85] | 1.24x |
+| tls-16 | 0047da5 | 251,443 | 229,974 | **0.93x** [0.90, 0.96] | 1.08x |
+| json-64 | 0047da5 | 337,228 | 424,382 | 1.24x [1.21, 1.27] | 0.78x |
+| churn-64 | 0047da5 | 65,137 | 75,679 | 1.16x [1.14, 1.18] | 0.93x |
+| plaintext-64 | 655284c | 357,863 | 438,592 | 1.21x [1.15, 1.28] | 0.80x |
+| large-64 | 655284c | 81,665 | 83,568 | 1.02x [1.01, 1.04] | 0.94x |
+| huge-32 | 655284c | 9,281 | 9,205 | 0.99x [0.96, 1.03] | 1.01x |
 
-| Workload | Conns | pool RPS | before RPS | Sockets RPS | CPU pool / before / sockets (ms) |
-|---|---:|---:|---:|---:|---:|
-| Static 118 KB | 20 | 6,075 ± 219 | 5,567 ± 161 | 5,777 ± 263 | 157 / 172 / 165 |
-| Static 118 KB | 100 | 6,333 ± 355 | 5,070 ± 204 | 5,625 ± 410 | 155 / 194 / 175 |
-| Static 118 KB | 500 | 5,020 ± 164 | 4,471 ± 151 | 4,345 ± 186 | 197 / 221 / 227 |
-| Plaintext | 100 | 38,617 ± 2,477 | 39,555 ± 1,259 | 33,647 ± 1,180 | 24.8 / 24.3 / 28.4 |
-| JSON | 100 | 45,098 ± 1,436 | 42,551 ± 1,830 | 34,089 ± 3,004 | 21.1 / 22.3 / 28.1 |
-
-* **The gap was real.** `before` trailed sockets in every round at 20 and 100 connections (by 2-17%). An earlier
-  write-up called it noise: it used normal rather than Student-t intervals and did not compare the rounds.
-* **Cause:** the connection pipes used the pipe default, which rents from `ArrayPool<byte>.Shared`. Output blocks
-  are rented on ThreadPool threads and returned on the IO thread, and a 118 KB response needs about 29 of them;
-  the measurements fit the shared pool's bounded per-thread and per-core caches overflowing, so new arrays kept
-  being allocated (and each send had to pin its arrays with a `GCHandle`). Per request at 100 connections (two
-  measurements): 6.1-6.8 page faults versus 1.4-1.6 for sockets, and 3.4-4.1x the `madvise`/`mprotect` calls; a
-  page-fault profile put 91% of the faults under the static-file copy loop.
-* **Fix:** each listener now gives its connections a pool of recycled, pinned 4 KiB blocks, as the socket transport
-  does: Kestrel's pool on .NET 10 (`IMemoryPoolFactory<byte>`), a copy of its design on .NET 8/9. Page faults drop
-  to about 1.0 per request. `pool` beats `before` in every round on the static file (+6% to +33%) and beats sockets
-  in 14 of 15 static rounds.
-* **Plaintext and JSON are unchanged:** a separate paired run, 10 rounds of `pool` against `before` only, gives
-  +1.1% ± 2.3% (plaintext) and -0.1% ± 2.0% (JSON).
-* **Memory:** after a 10 s static-file run at 500 connections, resident memory 5 s later is 228 MB (`pool`), 172 MB
-  (`before`) and 232 MB (sockets); the peaks are 282, 207 and 239 MB. Like the socket transport's, the pool keeps
-  blocks for reuse; on .NET 10 Kestrel's pool releases idle blocks over time, on .NET 8/9 it keeps its peak (as
-  Kestrel's own pool does on those versions).
-* Measured on .NET 10 only. Scripts and raw data are not part of the repository.
+* **Few connections:** see [KNOWN-ISSUES](docs/KNOWN-ISSUES.md#performance). With plaintext-16 the 99th percentile at the same rate was still
+  16% lower with io_uring; with tls-16 it was 26% higher.
+* **Large responses:** at 0047da5, large-64 at 70% load stalled for 60-640 ms (sockets at most 15 ms), and large-64 reached 1.07x, huge-32 0.96x. 655284c
+  sent large responses with the kernel's worker threads, without stalls; that was replaced for other reasons by ThreadPool threads. The
+  replacement is tested, but **its speed on several processors is not measured yet**.
+* The load generator was at 80-94% of its four cores with small requests, so it may have held back the faster one.
 
 ## Prerequisites
 

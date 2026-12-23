@@ -84,9 +84,9 @@ probe showed it; otherwise it was established by independent source reviews.
 ## Performance
 
 * **Few connections on several processors:** with 16 connections that send small requests as fast as they can, on 4 processors,
-  SocketTransport answers about a fifth more of them. Every request passes from the ring's thread to the application's and back, and with
-  so few there is little to handle in batches. At the same request rate, the 99th percentile of the latency is lower with io_uring. On one
-  processor, and with 64 connections or more, io_uring is ahead.
+  SocketTransport answers about a fifth more of them, and about 8% more with TLS. Every request passes from the ring's thread to the application's and back, and with
+  so few there is little to handle in batches. At the same request rate, the 99th percentile of the latency was 16% lower with
+  io_uring without TLS and 26% higher with it. On one processor, and with 64 connections or more, io_uring is ahead.
 * **Large responses at high load:** a ring sends on one thread, and that is work for a whole processor at about 20 Gbit/s. What exceeds
   512 KB per pass is therefore sent by ThreadPool threads, as all responses are with SocketTransport, unless there is only one processor.
   Before that, a ring that fell behind needed up to half a second to catch up.
