@@ -31,6 +31,19 @@ public class PipeSchedulerTests
     }
 
     [Fact]
+    public void LoopIsAboutToRun_FromBeingWokenUntilItRuns()
+    {
+        var scheduler = new IoUringPipeScheduler(static () => { });
+        scheduler.IsLoopAboutToRun.Should().BeFalse();
+        scheduler.TryPark().Should().BeTrue();
+        scheduler.IsLoopAboutToRun.Should().BeFalse("nobody has woken it");
+        scheduler.Schedule(static _ => { }, null);
+        scheduler.IsLoopAboutToRun.Should().BeTrue();
+        scheduler.Unpark();
+        scheduler.IsLoopAboutToRun.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task NoItemIsLeftBehindInFrontOfAWaitingLoop()
     {
         const int Producers = 3, Items = 60_000;

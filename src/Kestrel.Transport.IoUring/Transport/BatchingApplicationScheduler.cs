@@ -20,9 +20,14 @@ internal sealed class BatchingApplicationScheduler(ILogger logger) : PipeSchedul
     private int _workerRequested; // 1 from asking the pool for a worker until that worker looks at the queue
     private int _loopThreadId;
     private bool _flushOwed; // loop thread only
+    private IoUringPipeScheduler? _loop;
 
     /// <summary>From now on, what the calling thread schedules waits for its next <see cref="Flush"/>.</summary>
-    public void AttachLoop() => Volatile.Write(ref _loopThreadId, Environment.CurrentManagedThreadId);
+    public void AttachLoop(IoUringPipeScheduler? loop = null)
+    {
+        Volatile.Write(ref _loop, loop);
+        Volatile.Write(ref _loopThreadId, Environment.CurrentManagedThreadId);
+    }
 
     /// <summary>
     /// Any thread: the loop has ended or is stuck. Hands over whatever it still held back; later items are handed over at once.
@@ -30,6 +35,7 @@ internal sealed class BatchingApplicationScheduler(ILogger logger) : PipeSchedul
     public void DetachLoop()
     {
         Volatile.Write(ref _loopThreadId, 0);
+        Volatile.Write(ref _loop, null);
         EnsureWorker();
     }
 
@@ -89,6 +95,23 @@ internal sealed class BatchingApplicationScheduler(ILogger logger) : PipeSchedul
         // A handler for AsyncLocal changes can make the restored context dirty again; the pool cleans up after that too.
         while (ReferenceEquals(ExecutionContext.Capture(), clean) &&
             Environment.TickCount64 - started < QuantumMilliseconds &&
-            _items.TryDequeue(out item));
+            (_items.TryDequeue(out item) || TryMakeWay(started, out item)));
+    }
+
+    /// <summary>
+    /// No items are left, but the loop has been woken, usually by what this worker has just sent, and will soon bring more. So the worker
+    /// yields once before it goes back to the pool, which lets the loop run if it waits for this processor. With 64 busy TLS connections, four
+    /// processors and .NET 11 that made 25-28% more requests; spinning instead was much worse, and yielding more often no better. This does
+    /// not wait for the loop, which may be stuck.
+    /// </summary>
+    private bool TryMakeWay(long started, out (Action<object?> Action, object? State) item)
+    {
+        item = default;
+        if (Volatile.Read(ref _loop) is not { IsLoopAboutToRun: true })
+            return false;
+
+        Thread.Yield();
+        // If it took longer than this worker's turn, whoever has brought an item meanwhile has asked for another worker.
+        return Environment.TickCount64 - started < QuantumMilliseconds && _items.TryDequeue(out item);
     }
 }
