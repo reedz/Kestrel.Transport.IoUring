@@ -29,6 +29,15 @@ public class DirectSendTests
             IoLoopIterationHook = hold.Wait,
         };
         listener.Bind(options.ListenBacklog);
+        // The ring may be faster than the ThreadPool every time, so some are sent at once; for the rest it is a race.
+        int offers = 0;
+        DirectSend.QueueForTests = item =>
+        {
+            if (++offers % 2 == 0)
+                item.Execute();
+            else
+                ThreadPool.UnsafeQueueUserWorkItem(item, preferLocal: false);
+        };
         var clients = new List<Socket>();
         try
         {
@@ -73,6 +82,7 @@ public class DirectSendTests
         }
         finally
         {
+            DirectSend.QueueForTests = null;
             hold.Set();
             foreach (Socket client in clients)
                 client.Dispose();
