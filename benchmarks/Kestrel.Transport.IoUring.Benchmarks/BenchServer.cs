@@ -11,8 +11,7 @@ namespace Kestrel.Transport.IoUring.Benchmarks;
 
 /// <summary>What a server process reports about itself once it is ready, so that a run can prove what it measured.</summary>
 public sealed record ServerInfo(
-    string Transport, int Rings, uint SetupFlags, bool BufferRing, bool RegisteredFiles, string Runtime, bool ServerGc, int Processors,
-    int ProcessId = 0);
+    string Transport, int Rings, uint SetupFlags, bool BufferRing, bool RegisteredFiles, string Runtime, bool ServerGc, int Processors);
 
 /// <summary>The server under test: one endpoint, one transport, the same application for all of them.</summary>
 public static class BenchServer
@@ -113,8 +112,7 @@ public static class BenchServer
             parts.Contains("files") && RingsHaveFiles(),
             Environment.Version.ToString(),
             GCSettings.IsServerGC,
-            Environment.ProcessorCount,
-            Environment.ProcessId);
+            Environment.ProcessorCount);
         Console.WriteLine(ReadyPrefix + JsonSerializer.Serialize(info));
         await app.WaitForShutdownAsync();
     }
@@ -188,7 +186,10 @@ public static class BenchServer
                 await response.Body.WriteAsync(s_plaintext);
                 break;
             case "/api":
-                await HandleApiAsync(context);
+                await HandleApiAsync(context, wait: true);
+                break;
+            case "/chat":
+                await HandleApiAsync(context, wait: false);
                 break;
             case "/large":
                 response.ContentLength = s_large.Length;
@@ -227,14 +228,17 @@ public static class BenchServer
     private sealed record NewMessage(string Channel, string Text);
 
     /// <summary>
-    /// A typical backend of a chat: reads JSON if there is any, waits for other services (median 15 ms, 99th percentile 200 ms) and answers
-    /// with about 1.5 KB of JSON.
+    /// A typical backend of a chat: reads JSON if there is any, may wait for other services (median 15 ms, 99th percentile 200 ms) and
+    /// answers with about 1.5 KB of JSON. The wait hides what the transport adds.
     /// </summary>
-    private static async Task HandleApiAsync(HttpContext context)
+    private static async Task HandleApiAsync(HttpContext context, bool wait)
     {
         NewMessage? sent = context.Request.Method == HttpMethods.Post ? await context.Request.ReadFromJsonAsync<NewMessage>() : null;
-        double normal = Math.Sqrt(-2 * Math.Log(1 - Random.Shared.NextDouble())) * Math.Cos(2 * Math.PI * Random.Shared.NextDouble());
-        await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(15 * Math.Exp(1.113 * normal), 1000)));
+        if (wait)
+        {
+            double normal = Math.Sqrt(-2 * Math.Log(1 - Random.Shared.NextDouble())) * Math.Cos(2 * Math.PI * Random.Shared.NextDouble());
+            await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(15 * Math.Exp(1.113 * normal), 1000)));
+        }
         DateTimeOffset now = DateTimeOffset.UtcNow;
         await context.Response.WriteAsJsonAsync(new Thread(Guid.NewGuid().ToString(), sent?.Channel ?? "general",
             [.. Enumerable.Range(0, 6).Select(i => new Message(

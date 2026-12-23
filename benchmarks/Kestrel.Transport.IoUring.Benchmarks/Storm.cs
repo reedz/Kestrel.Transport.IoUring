@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 
 namespace Kestrel.Transport.IoUring.Benchmarks;
 
@@ -14,7 +15,8 @@ namespace Kestrel.Transport.IoUring.Benchmarks;
 /// </summary>
 public static class Storm
 {
-    private static readonly byte[] s_request = Encoding.ASCII.GetBytes("GET /json HTTP/1.1\r\nHost: x\r\n\r\n");
+    private static readonly byte[] s_request = Encoding.ASCII.GetBytes("GET /plaintext HTTP/1.1\r\nHost: x\r\n\r\n");
+    private static readonly byte[] s_end = "\r\n\r\nHello, World!"u8.ToArray();
     private static readonly TimeSpan s_limit = TimeSpan.FromSeconds(30);
 
     public static async Task<int> RunAsync(string[] args)
@@ -36,10 +38,14 @@ public static class Storm
         {
             foreach (string arm in Random.Shared.Next(2) == 0 ? arms : [.. arms.Reverse()])
             {
-                using ServerProcess server = ServerProcess.Start(serverHost, Get("--server-cpus", "0"), directory: null, ["server", arm, $"{port}", "True", "0.0.0.0"]);
+                port++; // the client's ports of the last one are not free yet
+                using ServerProcess server = await ServerProcess.StartAsync(
+                    serverHost, Get("--server-cpus", "0"), directory: null, TimeSpan.FromSeconds(60 + waves * 65), ["server", arm, $"{port}", "True", "0.0.0.0"]);
                 try
                 {
-                    await server.ReadyAsync();
+                    ServerInfo info = JsonSerializer.Deserialize<ServerInfo>(await server.ReadyAsync())!;
+                    if (info.Transport != arm.Split('+')[0])
+                        throw new InvalidOperationException($"the server is not what was asked for: {info}");
                     for (int wave = 0; wave < waves; wave++)
                     {
                         (double[] times, string[] failures) = await WaveAsync(new IPEndPoint(address, port), connections);
@@ -49,15 +55,14 @@ public static class Storm
                             Console.WriteLine($"{arm} wave {wave}: {failures.Length} of {connections} FAILED: " +
                                 string.Join("; ", failures.GroupBy(static f => f).OrderByDescending(static g => g.Count()).Take(3).Select(static g => $"{g.Count()}x {g.Key}")));
                         }
-                        if (times.Length > 0)
+                        else
                             results[arm].Add((At(times, 0.5), At(times, 0.99), times[^1], wave == 0));
                         await Task.Delay(1000);
                     }
                 }
                 finally
                 {
-                    await server.SignalAsync("KILL");
-                    await server.WaitForExitAsync();
+                    await server.EndAsync();
                 }
             }
         }
@@ -93,26 +98,15 @@ public static class Storm
         // All stay connected until the last has its answer.
         var end = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int waiting = connections;
+        long started = 0;
         Task[] clients = [.. Enumerable.Range(0, connections).Select(async _ =>
         {
             await start.Task;
-            long started = Stopwatch.GetTimestamp();
-            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-            using var limit = new CancellationTokenSource(s_limit);
             try
             {
-                await socket.ConnectAsync(server, limit.Token);
-                await using var tls = new SslStream(new NetworkStream(socket));
-                await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-                {
-                    TargetHost = "localhost",
-                    RemoteCertificateValidationCallback = static delegate { return true; },
-                }, limit.Token);
-                await tls.WriteAsync(s_request, limit.Token);
-                var answer = new byte[1024];
-                int read = await tls.ReadAsync(answer, limit.Token);
-                if (!answer.AsSpan(0, read).StartsWith("HTTP/1.1 200"u8))
-                    throw new IOException($"unexpected answer of {read} bytes");
+                using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                using var limit = new CancellationTokenSource(s_limit);
+                await using var tls = await AskAsync(socket, server, limit.Token);
                 times.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
                 Leave();
                 await end.Task;
@@ -129,8 +123,31 @@ public static class Storm
                     end.TrySetResult();
             }
         })];
+        // One moment for all: what a client waits for a thread of this process counts for both transports.
+        started = Stopwatch.GetTimestamp();
         start.SetResult();
-        await Task.WhenAll(clients);
+        await Task.WhenAll(clients).WaitAsync(2 * s_limit);
         return ([.. times.Order()], [.. failures]);
+    }
+
+    private static async Task<SslStream> AskAsync(Socket socket, IPEndPoint server, CancellationToken limit)
+    {
+        await socket.ConnectAsync(server, limit);
+        var tls = new SslStream(new NetworkStream(socket));
+        await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        {
+            TargetHost = "localhost",
+            RemoteCertificateValidationCallback = static delegate { return true; },
+        }, limit);
+        await tls.WriteAsync(s_request, limit);
+        var answer = new byte[1024];
+        int length = 0, read;
+        while ((read = await tls.ReadAsync(answer.AsMemory(length), limit)) > 0)
+        {
+            length += read;
+            if (answer.AsSpan(0, length).EndsWith(s_end))
+                return answer.AsSpan().StartsWith("HTTP/1.1 200"u8) ? tls : throw new IOException("not the right answer");
+        }
+        throw new IOException($"the answer ended after {length} bytes");
     }
 }

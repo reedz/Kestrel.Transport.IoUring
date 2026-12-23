@@ -1,0 +1,42 @@
+diff --git a/src/wrk.c b/src/wrk.c
+index 1049f0b..e06d257 100644
+--- a/src/wrk.c
++++ b/src/wrk.c
+@@ -265,6 +265,12 @@ void *thread_main(void *arg) {
+ 
+     double throughput = (thread->throughput / 1000000.0) / thread->connections;
+ 
++    // Requests of a connection are a period apart. Spread the connections over it: 5 ms apart, those of a slow one would send in a burst.
++    double spacing = 1 / (throughput * 1000) / thread->connections; // ms
++    if (spacing < 5) spacing = 5;
++    uint64_t opening = thread->connections * spacing;
++    uint64_t first = tinymt64_generate_double(&thread->rand) * spacing; // not all threads at the same moment
++
+     connection *c = thread->cs;
+ 
+     for (uint64_t i = 0; i < thread->connections; i++, c++) {
+@@ -276,12 +282,11 @@ void *thread_main(void *arg) {
+         c->catch_up_throughput = throughput * 2;
+         c->complete   = 0;
+         c->caught_up  = true;
+-        // Stagger connects 5 msec apart within thread:
+-        aeCreateTimeEvent(loop, i * 5, delayed_initial_connect, c, NULL);
++        aeCreateTimeEvent(loop, first + i * spacing, delayed_initial_connect, c, NULL);
+     }
+ 
+-    uint64_t calibrate_delay = CALIBRATE_DELAY_MS + (thread->connections * 5);
+-    uint64_t timeout_delay = TIMEOUT_INTERVAL_MS + (thread->connections * 5);
++    uint64_t calibrate_delay = CALIBRATE_DELAY_MS + opening;
++    uint64_t timeout_delay = TIMEOUT_INTERVAL_MS + opening;
+ 
+     aeCreateTimeEvent(loop, calibrate_delay, calibrate, thread, NULL);
+     aeCreateTimeEvent(loop, timeout_delay, check_timeouts, thread, NULL);
+@@ -376,7 +381,7 @@ static int check_timeouts(aeEventLoop *loop, long long id, void *data) {
+     uint64_t maxAge = now - (cfg.timeout * 1000);
+ 
+     for (uint64_t i = 0; i < thread->connections; i++, c++) {
+-        if (maxAge > c->start) {
++        if (c->start && maxAge > c->start) { // one that has not sent anything yet waits for nothing
+             thread->errors.timeout++;
+         }
+     }

@@ -144,7 +144,8 @@ dotnet run -c Release -f net11.0 --project benchmarks/Kestrel.Transport.IoUring.
 
 * With `--server-host user@host --address 10.0.0.4` the server runs on another machine, which is reached with `ssh` and has the same build
   in the same directory. `--rates 1000,10000` compares latency, CPU time and memory at these numbers of requests per second. The workloads
-  for that (`json-2000`, `tls-2000`, `page-2000`, `wait-2000`, `upload-2000`, `api-2000`, `json-10000`, `tls-10000`) have to be named.
+  for that (`json-2000`, `tls-2000`, `page-2000`, `wait-2000`, `upload-2000`, `chat-2000`, `chat-64`, `api-2000`, `json-10000`, `tls-10000`) have to be named. `wrk2` needs
+  `benchmarks/wrk2-many-connections.patch`: without it, thousands of connections send their few requests in bursts.
   `storm` measures thousands of TLS clients that connect at the same moment.
 * An arm is `sockets` or `iouring`, optionally with variants: `iouring+inline+plain+rings4`. The baseline comes first. `iouring@directory`
   runs the server from another build of the benchmarks, to compare two versions of the library.

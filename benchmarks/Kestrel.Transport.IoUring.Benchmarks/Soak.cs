@@ -82,7 +82,7 @@ public static class Soak
         if (roundSeconds < 4 || clients < 8 || duration <= TimeSpan.Zero || restartEvery is 1 or 2)
             throw new ArgumentException("At least 8 clients, one of each kind, rounds of 4 seconds, and two rounds between restarts.");
 
-        Server? server = await StartServerAsync(arm, port, cpus, serverHost);
+        Server? server = await StartServerAsync(arm, port, cpus, serverHost, duration + TimeSpan.FromMinutes(10));
         long started = Stopwatch.GetTimestamp();
         Stats? baseline = null;
         int round = 0, roundsSinceStart = 0;
@@ -109,7 +109,7 @@ public static class Soak
                     await ending.EndAsync(s_patience, "the server did not stop within 60 s");
                     await Task.WhenAll(load).WaitAsync(2 * s_patience);
                     Console.WriteLine($"{Elapsed()} round {round}: stopped under load in {Stopwatch.GetElapsedTime(stopped).TotalSeconds:F1} s");
-                    server = await StartServerAsync(arm, port, cpus, serverHost);
+                    server = await StartServerAsync(arm, port, cpus, serverHost, duration + TimeSpan.FromMinutes(10));
                     baseline = null;
                     roundsSinceStart = 0;
                     continue;
@@ -132,7 +132,7 @@ public static class Soak
                     baseline = stats;
                 else if (baseline != null && (stats.WorkingSetMb > baseline.WorkingSetMb * 2 + 100 || stats.HeapMb > baseline.HeapMb * 2 + 100))
                     Fail($"memory grew from {baseline.WorkingSetMb} ({baseline.HeapMb} on the heap) to {stats.WorkingSetMb} ({stats.HeapMb}) MB");
-                else if (baseline != null && stats.Threads > baseline.Threads + 50)
+                else if (baseline != null && stats.Threads > baseline.Threads + 50 + clients / 4)
                     Fail($"there were {baseline.Threads} threads and are {stats.Threads}");
             }
 
@@ -194,16 +194,17 @@ public static class Soak
         }
     }
 
-    private static async Task<Server> StartServerAsync(string arm, int port, string? cpus, string? host)
+    private static async Task<Server> StartServerAsync(string arm, int port, string? cpus, string? host, TimeSpan lifetime)
     {
-        ServerProcess server = ServerProcess.Start(host, cpus, directory: null, ["soak-server", arm, $"{port}"]);
+        ServerProcess server = await ServerProcess.StartAsync(host, cpus, directory: null, lifetime, ["soak-server", arm, $"{port}"]);
         try
         {
             Console.WriteLine(await server.ReadyAsync());
         }
         catch
         {
-            await server.SignalAsync("KILL");
+            await server.EndAsync();
+            server.Dispose();
             throw;
         }
         return new(server, Task.Run(async () =>
