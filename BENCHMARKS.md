@@ -80,9 +80,11 @@ Commit 17954c6, one core for the server, three for the load generator, one ring.
 
 * **Few connections:** see [KNOWN-ISSUES](docs/KNOWN-ISSUES.md#performance). With plaintext-16 the 99th percentile at the same rate was still
   16% lower with io_uring; with tls-16 it was 26% higher.
-* **Large responses:** at 0047da5, large-64 at 70% load stalled for 60-640 ms (sockets at most 15 ms), and large-64 reached 1.07x, huge-32 0.96x. 655284c
-  sent large responses with the kernel's worker threads, without stalls; that was replaced for other reasons by ThreadPool threads. The
-  replacement is tested, but **its speed on several processors is not measured yet**.
+* **Large responses:** at 0047da5, large-64 reached 1.07x and huge-32 0.96x, but large-64 at 70% load stalled for 60-640 ms (sockets at
+  most 15 ms). 655284c sent large responses with the kernel's worker threads, without stalls; that was replaced for other reasons by
+  ThreadPool threads. The replacement is tested, but **its speed on several processors is not measured yet**.
+* **Large responses with TLS** (tls-large-32): 0.91x [0.88, 0.95] with a load generator that was itself at its limit (95% of four cores).
+  With eight cores for the load generator both were equal (1.00x), with 8% less CPU for io_uring.
 * The load generator was at 80-94% of its four cores with small requests, so it may have held back the faster one.
 
 ## Prerequisites
