@@ -105,14 +105,14 @@ public class AcceptAdmissionTests
             Diagnostics.TransportMetrics.AcceptPausesForTests.Should().BeGreaterThan(pausesBefore);
 
             // What the others send stays in the kernel: nobody has decided to serve them yet.
-            string local = $":{((IPEndPoint)listener.EndPoint).Port:X4}";
+            string local = $"0100007F:{((IPEndPoint)listener.EndPoint).Port:X4}";
             await Conformance.TransportHarness.WaitUntilAsync(() => UnreadConnections() == 5, "one connection is received from");
             await Task.Delay(100);
             UnreadConnections().Should().Be(5);
 
             // By remote address: the kernel may list a connection twice if others come and go while the file is read.
             int UnreadConnections() => File.ReadLines("/proc/net/tcp").Select(static line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-                .Where(row => row[1].EndsWith(local, StringComparison.Ordinal) && row[3] == "01" && !row[4].EndsWith(":00000000", StringComparison.Ordinal))
+                .Where(row => row[1] == local && row[3] == "01" && !row[4].EndsWith(":00000000", StringComparison.Ordinal))
                 .DistinctBy(static row => row[2]).Count();
 
             for (int i = 0; i < 6; i++)

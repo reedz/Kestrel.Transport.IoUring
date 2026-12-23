@@ -47,6 +47,10 @@ public static class Soak
     }
 
     private static readonly TimeSpan s_patience = TimeSpan.FromSeconds(60);
+
+    // Larger than any response over HTTP/2: with a smaller one Kestrel 11.0.1 sometimes never finishes a stream, on any transport (see
+    // docs/KNOWN-ISSUES.md).
+    private static int s_http2Window = 16 * 1024 * 1024;
     private static readonly ConcurrentQueue<string> s_failures = new();
     private static readonly long[] s_checkedByKind = new long[Kinds];
     private const int Kinds = 6; // whose exchanges are checked; the others misbehave
@@ -71,6 +75,9 @@ public static class Soak
         string host = Get("--host", "127.0.0.1");
         string? cpus = Get("--server-cpus", "") is { Length: > 0 } list ? list : null;
 
+        s_http2Window = int.Parse(Get("--h2-window", $"{s_http2Window}"));
+        if (only is < -1 or > 7)
+            throw new ArgumentException("--only takes 0 to 7, the kind of client.");
         if (roundSeconds < 4 || clients < 8 || duration <= TimeSpan.Zero || restartEvery is 1 or 2)
             throw new ArgumentException("At least 8 clients, one of each kind, rounds of 4 seconds, and two rounds between restarts.");
 
@@ -220,15 +227,22 @@ public static class Soak
     {
         private readonly long _started = Stopwatch.GetTimestamp();
         internal string? Closed;
-        internal readonly ConcurrentDictionary<string, string> Requests = new();
+        internal readonly ConcurrentDictionary<string, TrackedRequest> Requests = new();
 
         internal string At => $"{Stopwatch.GetElapsedTime(_started).TotalSeconds:F3} s";
 
         public override string ToString() =>
             $"{id} at {endPoint}, open for {At}, transport closed after {Closed ?? "-"}: " +
-            string.Join("; ", Requests.OrderBy(static request => request.Key).Select(static request => $"{request.Key} {request.Value}"));
+            string.Join("; ", Requests.ToArray().OrderBy(static request => request.Key).Select(static request => $"{request.Key} {request.Value}"));
 
         public void Dispose() => s_tracked.TryRemove(id, out _);
+    }
+
+    private sealed class TrackedRequest(string name)
+    {
+        internal volatile string Stage = "", Aborted = "";
+
+        public override string ToString() => $"{name}: {Stage}{Aborted}";
     }
 
     private static readonly ConcurrentDictionary<string, Tracked> s_tracked = new();
@@ -236,8 +250,8 @@ public static class Soak
     internal static IDisposable Track(ConnectionContext connection)
     {
         var tracked = new Tracked(connection.ConnectionId, connection.LocalEndPoint);
-        s_tracked[connection.ConnectionId] = tracked;
         connection.ConnectionClosed.Register(static state => ((Tracked)state!).Closed = ((Tracked)state).At, tracked);
+        s_tracked[connection.ConnectionId] = tracked;
         return tracked;
     }
 
@@ -246,14 +260,16 @@ public static class Soak
     {
         if (!s_tracked.TryGetValue(context.Connection.Id, out Tracked? tracked))
             return static _ => { };
-        string id = context.TraceIdentifier, name = $"{context.Request.Protocol} {context.Request.Path}{context.Request.QueryString}";
+        string id = context.TraceIdentifier;
+        var request = new TrackedRequest($"{context.Request.Protocol} {context.Request.Path}{context.Request.QueryString}");
         context.Response.OnCompleted(() =>
         {
             tracked.Requests.TryRemove(id, out _);
             return Task.CompletedTask;
         });
-        context.RequestAborted.Register(() => tracked.Requests.AddOrUpdate(id, "", (_, stage) => stage + $" [aborted after {tracked.At}]"));
-        return stage => tracked.Requests[id] = $"{name}: {stage} since {tracked.At}";
+        context.RequestAborted.Register(() => request.Aborted = $" [aborted after {tracked.At}]");
+        tracked.Requests[id] = request;
+        return stage => request.Stage = $"{stage} since {tracked.At}";
     }
 
     // ── After a round ──
@@ -316,10 +332,9 @@ public static class Soak
         {
             SslOptions = new SslClientAuthenticationOptions { RemoteCertificateValidationCallback = delegate { return true; } },
             EnableMultipleHttp2Connections = true,
-            // Larger than any response: with a smaller one Kestrel 10.0.16 and 11.0.1 sometimes never finish an HTTP/2 stream, on any
-            // transport (dotnet/aspnetcore#53736, fixed in later versions).
-            InitialHttp2StreamWindowSize = 16 * 1024 * 1024,
         };
+        if (version == HttpVersion.Version20)
+            handler.InitialHttp2StreamWindowSize = s_http2Window;
         return new HttpClient(handler)
         {
             BaseAddress = new Uri($"{(tls ? "https" : "http")}://{host}:{port}"),

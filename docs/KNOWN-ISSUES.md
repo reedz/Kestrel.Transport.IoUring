@@ -68,10 +68,10 @@ probe showed it; otherwise it was established by independent source reviews.
 
 ## Kestrel
 
-* **HTTP/2 responses that never finish** (.NET 10.0.16 and 11.0.1, probably all since .NET 7): when a client gives up on a large response, a
-  later one on the same connection may hang: `Response.Body.WriteAsync` never returns, and Kestrel logs "application never completed" for
-  the connection. This is dotnet/aspnetcore#53736 and happens with every transport; it was reproduced here with SocketTransport as well.
-  It is fixed in the branches for later versions of .NET 10 and 11. The soak test avoids it with a larger HTTP/2 window in the client.
+* **HTTP/2 responses that never finish** (seen with .NET 11.0.1): after a client has given up on a large response,
+  `Response.Body.WriteAsync` sometimes never returns, and Kestrel logs "application never completed" for the connection: about once in a
+  million exchanges of the soak test. It happens with SocketTransport as well, so it is not this transport. It resembles
+  dotnet/aspnetcore#53736, for which later versions of .NET 10 and 11 have a fix. The soak test avoids it with a larger window in the client (`--h2-window 65535` is the usual one).
 
 ## Formal models
 
@@ -91,18 +91,19 @@ probe showed it; otherwise it was established by independent source reviews.
 ## Performance
 
 * **Few connections on several processors:** with 16 connections that send small requests as fast as they can, on 4 processors,
-  SocketTransport answers 15-25% more of them, and up to 7% more with TLS. Every request passes from the ring's thread to the application's
+  SocketTransport answers 15-26% more of them, and 3-8% more with TLS. Every request passes from the ring's thread to the application's
   and back, and with so few there is little to handle in batches. On one processor, and with 32 connections or more, io_uring is ahead in
-  nearly every workload.
-* **The same with .NET 10 at high load:** at 70% of that rate, the 99th percentile of the latency was 14-44 ms without TLS and 50-250 ms
-  with it, 3-4 ms with SocketTransport. With .NET 11 it was the same as or better than with SocketTransport. Threads of .NET 10's ThreadPool
-  spin for a while when they run out of work, and the rings' threads have to wait for a processor. Setting the environment variable
-  `DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0` for the application brought it to 5 ms. Spreading the
-  connections over another ring made it worse, and another scheduling policy for the rings' threads changed nothing.
+  nearly every workload. (Large responses with TLS on 4 processors: SocketTransport answers 4-11% more, but the load generator was at its
+  limit.)
+* **The same with .NET 10 at high load:** at 70% of that rate, the 99th percentile of the latency was 16-27 ms without TLS and 53-131 ms
+  with it, 3-5 ms with SocketTransport. With .NET 11 it was the same as or better than with SocketTransport. Threads of .NET 10's ThreadPool
+  spin for a while when they run out of work, and the rings' threads have to wait for a processor. With the environment variable
+  `DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0` for the application it was 5 ms without TLS (two runs); with TLS that was not measured.
+  Spreading the connections over another ring made it worse, and another scheduling policy for the rings' threads changed nothing.
 * **Large responses at high load:** a ring sends on one thread, and that is work for a whole processor at about 20 Gbit/s. What exceeds
   512 KB per pass is therefore offered to ThreadPool threads, which send all responses with SocketTransport, unless there is only one
-  processor. A ring that has nothing else to do takes back what no thread has begun, but only 512 KB at a time. Without either of the two,
+  processor. A ring that has nothing else to do takes back what no thread has begun, but stops after 512 KB (or one larger send) at a time. Without either of the two,
   a ring that fell behind needed up to half a second to catch up.
 * **4,000 connections on one ring, on the 2 vCPU VM:** about 1 run in 10 of 30 s had requests waiting over 2 s. The cause was never
-  found. On a machine where server and load generator have their own cores it did not happen: 64 runs of the current code and 32 of
+  found. On a machine where server and load generator have their own cores it did not happen: 64 runs of the code of that time and 32 of
   the one the problem was seen with had no error, and no request took longer than 0.21 s.
