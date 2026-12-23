@@ -68,10 +68,11 @@ probe showed it; otherwise it was established by independent source reviews.
 
 ## Kestrel
 
-* **HTTP/2 responses that never finish** (seen with .NET 11.0.1): after a client has given up on a large response,
-  `Response.Body.WriteAsync` sometimes never returns, and Kestrel logs "application never completed" for the connection: about once in a
-  million exchanges of the soak test. It happens with SocketTransport as well, so it is not this transport. It resembles
-  dotnet/aspnetcore#53736, for which later versions of .NET 10 and 11 have a fix. The soak test avoids it with a larger window in the client (`--h2-window 65535` is the usual one).
+* **HTTP/2 responses that never finish** (seen with .NET 11.0.1 and a preview of 11.0.2): after a client has given up on a large response,
+  `Response.Body.WriteAsync` sometimes never returns, and Kestrel logs "application never completed" for the connection. With clients that
+  do this all the time it took 90,000 to 1 million exchanges. It happens with SocketTransport as well, so it is not this transport. It
+  resembles dotnet/aspnetcore#53736, but 11.0.2 has the fix for that. With a window larger than the response in the client it did not
+  happen in 1.8 million exchanges, so the soak test does that (`--h2-window 65535` is the usual one).
 
 ## Formal models
 
