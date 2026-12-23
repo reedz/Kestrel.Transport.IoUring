@@ -9,7 +9,7 @@ requests 1.3x, uploads 1.9-2.0x, large responses without TLS 1.1x), but **behind
 only 16 connections** (plaintext 0.79-0.87x; TLS 0.93-0.97x, within the noise).
 
 Machine: Azure F16as_v6 (AMD EPYC 9V74, 16 cores without SMT), Ubuntu, Linux 7.0, server and load generator on separate cores of the same
-L3 cache, loopback. A network card adds costs that are the same for both, so expect smaller ratios behind one.
+L3 cache, loopback. For a real network see [below](#over-a-network-with-thousands-of-connections): the ratios are smaller there.
 
 Workloads: the number is the number of connections. (On one processor there are up to two fewer, 15, 30, 63 and 255, because `wrk` gives
 each of its three threads the same number.) `large` is a response of 118 KB, `huge` 1 MB, `upload` a request of 64 KB, `churn` a
@@ -116,6 +116,64 @@ Four cores for the server, four for the load generator, three rings (the default
 * **Longest waits** at 70% load, 20 s per run, a new server for each: 1 MB responses with .NET 11 11-38 ms (12 runs), sockets 9-28 ms (14
   runs); 118 KB responses with .NET 10 10-66 ms (9 runs), sockets 17-165 ms (9 runs). One io_uring run of the table for .NET 10 had a 99th
   percentile of 272 ms with large-64, the others 4 ms; it did not happen again in 18 more, 9 each on two sets of cores.
+
+## Over a network, with thousands of connections
+
+Two Azure machines in the same proximity group, connected with accelerated networking (mlx5): the server F4as_v6 (4 cores, 3 rings), the load
+generator F16as_v6. .NET 11.0.1 unless it says otherwise, commit d5a9d50. `chat` is 1.5 KB of JSON over TLS, one of five requests a POST of 0.7 KB;
+`api` is the same behind a wait for other services (median 15 ms, 99th percentile 200 ms); `page` is 10 KB; the number is the number of
+connections.
+
+### As many requests as possible
+
+| Workload | Sockets, req/s | io_uring, req/s | Ratio [95% bounds] | CPU per request |
+|---|---:|---:|---:|---:|
+| json-2000 | 283,675 | 341,024 | 1.21x [1.21, 1.22] | 0.76x |
+| tls-2000 | 175,400 | 205,934 | 1.18x [1.16, 1.19] | 0.82x |
+| chat-2000 | 100,557 | 111,072 | 1.12x [1.10, 1.14] | 0.88x |
+| chat-2000, .NET 10 | 97,988 | 107,184 | 1.09x [1.07, 1.12] | 0.91x |
+| page-2000 | 145,171 | 144,667 | 1.00x [0.99, 1.00] (near the limit of the network) | 0.88x |
+| json-64 | 249,332 | 255,762 | 1.02x [1.02, 1.03] | 0.97x |
+| chat-64 | 123,590 | 103,793 | **0.84x** [0.82, 0.85] | 1.02x |
+| tls-16 | 103,086 | 99,657 | 0.97x [0.94, 1.00] | 1.04x |
+| tls-16, .NET 10 | 121,618 | 115,687 | **0.94x** [0.92, 0.96] | 1.07x |
+| chat over HTTP/2, 64 connections, 10 streams each | 278,285 | 259,171 | **0.94x** [0.92, 0.95] | 1.00x |
+| chat over HTTP/2, 500 connections, 2 streams each | 170,199 | 180,156 | 1.06x (3 pairs) | |
+
+HTTP/2 was measured with `h2load`, GET only.
+
+### At the same number of requests per second
+
+| Workload | Rate | p50, ms | p99, ms | p99.9, ms | CPU per request [95% bounds] |
+|---|---:|---:|---:|---:|---:|
+| chat-2000 | 1,000/s | 1.0 / 1.0 | 5.7 / 5.4 | 6.9 / 7.7 | 0.75x [0.70, 0.80] |
+| chat-2000 | 10,000/s | 3.3 / 3.5 | 15.8 / 12.8 | 17.9 / 14.7 | 0.79x [0.56, 1.13] |
+| chat-2000 | 50,000/s | 4.3 / 4.2 | 12.8 / 11.4 | 16.0 / 13.6 | 0.95x [0.82, 1.10] |
+| chat-2000, .NET 10 | 1,000/s | 1.1 / 1.0 | 8.0 / 3.6 | 9.5 / 5.4 | 0.89x [0.76, 1.05] |
+| chat-2000, .NET 10 | 10,000/s | 5.6 / 4.1 | 17.4 / 12.7 | 19.2 / 16.1 | 1.09x [0.71, 1.67] |
+| api-2000 | 1,000/s | 15.6 / 15.6 | 200 / 200 | 500 / 474 | 0.90x [0.80, 1.01] |
+| api-2000 | 10,000/s | 18.0 / 17.7 | 229 / 228 | 552 / 555 | 0.93x [0.85, 1.02] |
+| page-2000 | 10,000/s | 0.9 / 0.9 | 2.5 / 2.7 | 4.0 / 3.8 | 0.93x [0.85, 1.02] |
+| upload-2000 | 10,000/s | 1.1 / 1.1 | 5.3 / 5.0 | 6.6 / 6.2 | 0.69x [0.66, 0.71] |
+| tls-10000 | 1,000/s | 1.0 / 1.0 | 4.0 / 3.9 | 5.4 / 5.6 | 0.87x [0.86, 0.87] |
+| chat-2000, 20 ms round trip, packets lost | 5,000/s | 26 / 26 | 57 / 41 | 269 / 274 | 0.98x [0.81, 1.18] |
+| chat-2000, 50 ms round trip, packets lost | 5,000/s | 56 / 55 | 74 / 71 | 370 / 368 | 1.00x [0.51, 1.95] |
+
+Sockets / io_uring, medians of 4 pairs (3 for `upload` and for the last two). Lost: 0.25% of the packets in each direction, with netem and without
+segmentation offload at the load generator.
+
+* **At these rates the latency is about the same or lower.** The differences that are certain: chat-2000 with a round trip of 20 ms, 99th percentile
+  0.70x [0.62, 0.80], and with .NET 10 at 10,000/s 0.73x [0.63, 0.85]. The server used 0.1-0.2 of its 4 cores at 1,000 requests per second.
+* **Few, very busy connections are the weak side**, over a network too: `chat-64` and HTTP/2 with 64 connections. At 70% of the rate the slower
+  one reached, the 99th percentile of `chat-64` was equal; that of HTTP/2 at 179,000/s was 3.0 instead of 2.3 ms (1.30x [1.07, 1.59]).
+* **Memory:** 550 MB with both for 10,000 connections with TLS. With responses of 10 KB and with uploads io_uring needed more: 200 instead of 139 MB
+  for `page-2000` at full speed, 115 instead of 93 MB at 10,000/s, 161 instead of 139 MB for `upload-2000`.
+* **2,000 clients that connect at the same moment** with TLS all got an answer. The slowest waited up to 3.5 s with either. The listen queues
+  overflowed: they have 512 places by default (`Backlog`, `ListenBacklog`), and Linux repeats what does not fit after a second or more.
+* **Not usable:** 10 KB responses with the simulated round trip. Without segmentation offload the 99th percentile was 422 ms with both even without
+  any delay or loss, so this measures the simulation.
+* Zero-copy sends were tried in a prototype and not adopted: 9% more CPU per response of 118 KB, and with TLS a 99th percentile of 33 instead
+  of 2.4 ms.
 
 ## Prerequisites
 

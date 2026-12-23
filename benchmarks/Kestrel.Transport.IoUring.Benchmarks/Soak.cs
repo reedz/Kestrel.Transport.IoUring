@@ -85,6 +85,7 @@ public static class Soak
         Server? server = await StartServerAsync(arm, port, cpus, serverHost, duration + TimeSpan.FromMinutes(10));
         long started = Stopwatch.GetTimestamp();
         Stats? baseline = null;
+        long baselineChecked = 0;
         int round = 0, roundsSinceStart = 0;
         try
         {
@@ -94,6 +95,7 @@ public static class Soak
                 roundsSinceStart++;
                 s_stopping = false;
                 Array.Clear(s_checkedByKind);
+                long checkedBefore = Volatile.Read(ref s_checked);
                 using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(roundSeconds));
                 Task[] load = [.. Enumerable.Range(0, clients).Select(i => Task.Run(() => ClientAsync(i, only >= 0 ? only : i % 8, round, host, port, stop.Token)))];
                 if (restartEvery > 0 && round % restartEvery == 0)
@@ -125,14 +127,20 @@ public static class Soak
                 Stats stats = await SettleAsync(host, port, baseline);
                 if (stats.Transport.Count > 0 != arm.StartsWith("iouring", StringComparison.Ordinal))
                     Fail("the server does not run on the transport that was asked for");
-                Console.WriteLine($"{Elapsed()} round {round}: {Volatile.Read(ref s_checked):N0} checked; connections {stats.Connections}, descriptors " +
+                long checkedNow = Volatile.Read(ref s_checked), inThisRound = checkedNow - checkedBefore;
+                Console.WriteLine($"{Elapsed()} round {round}: {checkedNow:N0} checked; connections {stats.Connections}, descriptors " +
                     $"{stats.Descriptors}, threads {stats.Threads}, working set {stats.WorkingSetMb} MB, heap {stats.HeapMb} MB");
                 // The second round is the reference: by then pools and caches are filled.
                 if (roundsSinceStart == 2)
+                {
                     baseline = stats;
-                else if (baseline != null && (stats.WorkingSetMb > baseline.WorkingSetMb * 2 + 100 || stats.HeapMb > baseline.HeapMb * 2 + 100))
+                    baselineChecked = inThisRound;
+                }
+                else if (baseline != null && inThisRound < baselineChecked / 2)
+                    Fail($"only {inThisRound:N0} exchanges in round {round} after {baselineChecked:N0} in the second");
+                else if (baseline != null && (stats.WorkingSetMb > baseline.WorkingSetMb * 1.5 + 100 || stats.HeapMb > baseline.HeapMb * 1.5 + 50))
                     Fail($"memory grew from {baseline.WorkingSetMb} ({baseline.HeapMb} on the heap) to {stats.WorkingSetMb} ({stats.HeapMb}) MB");
-                else if (baseline != null && stats.Threads > baseline.Threads + 50 + clients / 4)
+                else if (baseline != null && stats.Threads > baseline.Threads + 50)
                     Fail($"there were {baseline.Threads} threads and are {stats.Threads}");
             }
 
@@ -560,22 +568,29 @@ public static class Soak
                 int size = int.Parse(context.Request.Query["n"]!), content = int.Parse(context.Request.Query["c"].FirstOrDefault() ?? "0");
                 bool slow = context.Request.Query.ContainsKey("slow");
                 response.ContentLength = size;
-                for (int sent = 0; sent < size;)
+                // Clients that leave early must not cost more than others: writing goes on without an error, and 20 MB take a while to compute.
+                for (int sent = 0; sent < size && !context.RequestAborted.IsCancellationRequested;)
                 {
                     int piece = Math.Min(size - sent, slow ? 1 + Random.Shared.Next(60_000) : 400_000);
                     byte[] bytes = ArrayPool<byte>.Shared.Rent(piece);
-                    FillContent(bytes.AsSpan(0, piece), content, sent);
-                    at($"write at {sent} of {size}");
-                    await response.Body.WriteAsync(bytes.AsMemory(0, piece));
-                    // At once, so that memory the transport still sends from would show up as wrong bytes.
-                    ArrayPool<byte>.Shared.Return(bytes);
+                    try
+                    {
+                        FillContent(bytes.AsSpan(0, piece), content, sent);
+                        at($"write at {sent} of {size}");
+                        await response.Body.WriteAsync(bytes.AsMemory(0, piece), context.RequestAborted);
+                    }
+                    finally
+                    {
+                        // At once, so that memory the transport still sends from would show up as wrong bytes.
+                        ArrayPool<byte>.Shared.Return(bytes);
+                    }
                     sent += piece;
                     if (!slow)
                         continue;
                     at($"flush at {sent} of {size}");
-                    await response.Body.FlushAsync();
+                    await response.Body.FlushAsync(context.RequestAborted);
                     if (Random.Shared.Next(4) == 0)
-                        await Task.Delay(1);
+                        await Task.Delay(1, context.RequestAborted);
                 }
                 break;
             case "/hash":
