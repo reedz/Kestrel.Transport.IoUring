@@ -3,89 +3,114 @@
 Kestrel with this transport ("io_uring") against Kestrel with its own SocketTransport ("sockets"), on the same runtime, with the defaults
 of both. The tool is in `benchmarks/`; how it works and how to run it is [below](#run).
 
-**In short:** on one processor io_uring answered more requests in every workload measured, 1.6-1.7x with small ones. On four processors it
-was ahead with 64 connections (1.2x with small requests), about equal with large responses, and **behind with only 16 connections**
-(0.84x plaintext, 0.93x TLS).
+**In short:** on one processor io_uring answered 1.6-1.8x as many small requests and was not measurably slower in any workload. On four
+processors it was ahead with 32 connections or more (small requests 1.3x, uploads 1.9-2.0x, large responses 1.1x) except for large
+responses with TLS (0.90-0.96x), and **behind with only 16 connections** (plaintext 0.80-0.87x, TLS 0.93-0.97x).
 
-> **These tables are older than the current code.** Each names its commit. Not measured yet: ThreadPool threads that help a ring with large
-> responses (f09ef33 and later), with more than one ring; and .NET 10 on several processors.
-
-Machine: Azure F16as_v6 (AMD EPYC, 16 cores without SMT), Ubuntu, Linux 7.0, server and load generator on separate cores of the same L3
-cache, loopback. A network card adds costs that are the same for both, so expect smaller ratios behind one.
+Machine: Azure F16as_v6 (AMD EPYC 9V74, 16 cores without SMT), Ubuntu, Linux 7.0, server and load generator on separate cores of the same
+L3 cache, loopback. A network card adds costs that are the same for both, so expect smaller ratios behind one.
 
 Workloads: the number is the number of connections. `large` is a response of 118 KB, `huge` 1 MB, `upload` a request of 64 KB, `churn` a
 new connection for each request, `compute` a request that keeps the processor busy for about a millisecond.
 
-Ratios are io_uring / sockets, the geometric mean of 5 pairs (3 for churn-64 on four processors and for commit 655284c) with one-sided 95% bounds; above 1 is better for requests, below 1 for CPU and latency.
-Latency is the 99th percentile with both at the same rate, 70% of what the slower one reached.
+Ratios are io_uring / sockets, the geometric mean of 5 pairs with one-sided 95% bounds; above 1 is better for requests, below 1 for CPU and
+latency. Latency is the 99th percentile with both at the same rate, 70% of what the slower one reached, 3 pairs. Bounds that are far apart
+mean that single runs had outliers, of either transport.
+
+Measured with commit d5a9d50 or, where that made no difference to the code that runs, shortly before (5488130: .NET 11, all but the large
+responses).
 
 ## One processor
 
-Commit 17954c6, one core for the server, three for the load generator, one ring.
+One core for the server, three for the load generator, one ring.
 
 ### .NET 11.0.1
 
 | Workload | Sockets, req/s | io_uring, req/s | Ratio [95% bounds] | CPU per request | p99 at equal load |
 |---|---:|---:|---:|---:|---:|
-| plaintext-16 | 71,886 | 116,568 | 1.63x [1.61, 1.64] | 0.62x | 0.84x [0.83, 0.85] |
-| plaintext-64 | 69,936 | 116,573 | 1.68x [1.65, 1.71] | 0.59x | 0.83x [0.77, 0.91] |
-| plaintext-256 | 67,890 | 110,241 | 1.62x [1.60, 1.64] | 0.62x | sockets did not sustain it |
-| json-64 | 67,850 | 113,134 | 1.67x [1.64, 1.71] | 0.60x | 0.85x [0.78, 0.93] |
-| async-64 | 69,003 | 117,541 | 1.70x [1.68, 1.72] | 0.59x | 0.87x [0.84, 0.91] |
-| churn-64 | 13,280 | 16,299 | 1.22x [1.19, 1.26] | 0.82x | 0.14x [0.01, 2.55] |
-| upload-32 | 19,655 | 21,272 | 1.08x [1.06, 1.09] | 0.93x | 0.96x [0.94, 0.98] |
-| large-64 | 18,960 | 23,292 | 1.23x [1.22, 1.24] | 0.81x | 0.85x [0.76, 0.96] |
-| tls-16 | 58,002 | 83,190 | 1.44x [1.42, 1.45] | 0.70x | 0.86x [0.85, 0.86] |
-| tls-64 | 55,113 | 82,457 | 1.49x [1.47, 1.51] | 0.67x | iouring did not sustain it |
-| tls-large-32 | 8,915 | 10,808 | 1.24x [1.21, 1.28] | 0.80x | 0.90x [0.85, 0.95] |
-| compute-32 | 822 | 826 | 1.00x [1.00, 1.01] | 0.99x | 0.93x [0.92, 0.94] |
-| **Geometric mean** | | | **1.39x** | | |
+| plaintext-16 | 74,200 | 123,118 | 1.66x [1.66, 1.67] | 0.60x | 0.83x [0.82, 0.84] |
+| plaintext-64 | 72,684 | 120,060 | 1.64x [1.62, 1.67] | 0.61x | 0.88x [0.87, 0.88] |
+| plaintext-256 | 72,238 | 114,466 | 1.59x [1.55, 1.63] | 0.63x | 0.82x [0.69, 0.98] |
+| json-64 | 70,900 | 114,944 | 1.63x [1.61, 1.66] | 0.61x | 0.85x [0.84, 0.86] |
+| async-64 | 71,700 | 118,507 | 1.66x [1.64, 1.67] | 0.60x | 0.86x [0.84, 0.87] |
+| churn-64 | 14,219 | 17,696 | 1.24x [1.19, 1.29] | 0.80x | 0.18x [0.01, 2.88] |
+| upload-32 | 20,380 | 43,622 | 2.12x [2.08, 2.17] | 0.47x | 0.74x [0.70, 0.79] |
+| large-64 | 18,020 | 20,467 | 1.17x [1.09, 1.26] | 0.86x | 0.99x [0.81, 1.22] |
+| huge-32 | 2,348 | 2,324 | 0.96x [0.91, 1.01] | 1.04x | 0.92x [0.77, 1.10] |
+| tls-16 | 59,263 | 87,357 | 1.46x [1.45, 1.48] | 0.68x | 0.85x [0.84, 0.86] |
+| tls-64 | 56,240 | 83,371 | 1.48x [1.46, 1.49] | 0.68x | 0.88x [0.85, 0.92] |
+| tls-large-32 | 9,112 | 11,365 | 1.24x [1.23, 1.25] | 0.80x | 0.96x [0.89, 1.04] |
+| compute-32 | 826 | 830 | 1.00x [1.00, 1.01] | 1.00x | 0.93x [0.90, 0.96] |
+| **Geometric mean** | | | **1.42x** | | |
 
-* Uploads and small requests were changed after this. With commit 0047da5 on .NET 11: plaintext-16 1.65x, plaintext-64 1.67x, plaintext-256
-  1.61x, json-64 1.65x.
-* "Did not sustain it": one of the two did not reach 98% of the rate in at least one run, so the latencies cannot be compared.
-
-### .NET 10
+### .NET 10.0.16
 
 | Workload | Sockets, req/s | io_uring, req/s | Ratio [95% bounds] | CPU per request | p99 at equal load |
 |---|---:|---:|---:|---:|---:|
-| plaintext-16 | 76,368 | 118,605 | 1.55x [1.53, 1.57] | 0.64x | 0.90x [0.90, 0.91] |
-| plaintext-64 | 73,427 | 126,263 | 1.73x [1.70, 1.76] | 0.58x | 0.86x [0.83, 0.89] |
-| plaintext-256 | 71,066 | 120,151 | 1.69x [1.67, 1.70] | 0.59x | 0.75x [0.72, 0.78] |
-| json-64 | 71,564 | 122,862 | 1.72x [1.71, 1.74] | 0.58x | 0.88x [0.84, 0.92] |
-| async-64 | 73,125 | 126,902 | 1.74x [1.72, 1.75] | 0.58x | 0.86x [0.80, 0.92] |
-| churn-64 | 17,356 | 30,287 | 1.75x [1.68, 1.83] | 0.57x | 0.80x [0.78, 0.82] |
-| upload-32 | 19,973 | 28,816 | 1.44x [1.43, 1.46] | 0.69x | 0.86x [0.82, 0.91] |
-| large-64 | 19,485 | 23,957 | 1.23x [1.22, 1.24] | 0.81x | 0.96x [0.83, 1.10] |
-| tls-16 | 57,025 | 81,889 | 1.43x [1.42, 1.45] | 0.70x | 0.91x [0.90, 0.92] |
-| tls-64 | 55,040 | 83,757 | 1.52x [1.50, 1.54] | 0.66x | 0.94x [0.92, 0.95] |
-| compute-32 | 823 | 828 | 1.01x [1.00, 1.01] | 0.99x | 0.98x [0.97, 0.99] |
-| **Geometric mean** | | | **1.51x** | | |
-
-* `tls-large-32` is missing for .NET 10.
+| plaintext-16 | 79,185 | 125,236 | 1.58x [1.57, 1.60] | 0.63x | 0.91x [0.90, 0.92] |
+| plaintext-64 | 76,166 | 136,668 | 1.80x [1.75, 1.85] | 0.56x | 0.85x [0.81, 0.90] |
+| plaintext-256 | 75,211 | 130,149 | 1.73x [1.71, 1.74] | 0.58x | 0.76x [0.73, 0.80] |
+| json-64 | 74,374 | 130,717 | 1.75x [1.72, 1.77] | 0.57x | 0.89x [0.87, 0.91] |
+| async-64 | 74,689 | 133,428 | 1.78x [1.75, 1.82] | 0.56x | 0.87x [0.87, 0.88] |
+| churn-64 | 18,289 | 31,300 | 1.73x [1.68, 1.78] | 0.57x | 0.68x [0.62, 0.73] |
+| upload-32 | 20,387 | 50,444 | 2.48x [2.46, 2.51] | 0.40x | 0.72x [0.71, 0.72] |
+| large-64 | 19,962 | 24,713 | 1.23x [1.22, 1.24] | 0.81x | 0.93x [0.91, 0.96] |
+| huge-32 | 2,148 | 2,363 | 1.11x [1.05, 1.17] | 0.90x | 0.94x [0.83, 1.06] |
+| tls-16 | 59,501 | 85,256 | 1.43x [1.43, 1.44] | 0.70x | 0.90x [0.87, 0.93] |
+| tls-64 | 57,442 | 86,948 | 1.52x [1.50, 1.53] | 0.66x | 0.87x [0.85, 0.90] |
+| tls-large-32 | 8,548 | 10,344 | 1.21x [1.20, 1.22] | 0.83x | 0.93x [0.88, 0.98] |
+| compute-32 | 827 | 830 | 1.00x [1.00, 1.01] | 1.00x | 0.97x [0.90, 1.05] |
+| **Geometric mean** | | | **1.52x** | | |
 
 ## Four processors
 
-.NET 11.0.1, four cores for the server, four for the load generator, three rings (the default there).
+Four cores for the server, four for the load generator, three rings (the default there).
 
-| Workload | Commit | Sockets, req/s | io_uring, req/s | Ratio [95% bounds] | CPU per request |
-|---|---|---:|---:|---:|---:|
-| plaintext-16 | 0047da5 | 326,527 | 273,726 | **0.84x** [0.82, 0.85] | 1.24x |
-| tls-16 | 0047da5 | 251,443 | 229,974 | **0.93x** [0.90, 0.96] | 1.08x |
-| json-64 | 0047da5 | 337,228 | 424,382 | 1.24x [1.21, 1.27] | 0.78x |
-| churn-64 | 0047da5 | 65,137 | 75,679 | 1.16x [1.14, 1.18] | 0.93x |
-| plaintext-64 | 655284c | 357,863 | 438,592 | 1.21x [1.15, 1.28] | 0.80x |
-| large-64 | 655284c | 81,665 | 83,568 | 1.02x [1.01, 1.04] | 0.94x |
-| huge-32 | 655284c | 9,281 | 9,205 | 0.99x [0.96, 1.03] | 1.01x |
+### .NET 11.0.1
 
-* **Few connections:** see [KNOWN-ISSUES](docs/KNOWN-ISSUES.md#performance). With plaintext-16 the 99th percentile at the same rate was still
-  16% lower with io_uring; with tls-16 it was 26% higher.
-* **Large responses:** at 0047da5, large-64 reached 1.07x and huge-32 0.96x, but large-64 at 70% load stalled for 60-640 ms (sockets at
-  most 15 ms). 655284c sent large responses with the kernel's worker threads, without stalls; that was replaced for other reasons by
-  ThreadPool threads. The replacement is tested, but **its speed on several processors is not measured yet**.
-* **Large responses with TLS** (tls-large-32): 0.91x [0.88, 0.95] with a load generator that was itself at its limit (95% of four cores).
-  With eight cores for the load generator both were equal (1.00x), with 8% less CPU for io_uring.
-* The load generator was at 80-94% of its four cores with small requests, so it may have held back the faster one.
+| Workload | Sockets, req/s | io_uring, req/s | Ratio [95% bounds] | CPU per request | p99 at equal load |
+|---|---:|---:|---:|---:|---:|
+| plaintext-16 | 311,876 | 273,985 | 0.87x [0.86, 0.88] | 1.21x | 0.83x [0.78, 0.88] |
+| plaintext-64 | 339,564 | 443,656 | 1.29x [1.17, 1.42] | 0.73x | 0.79x [0.64, 0.97] |
+| plaintext-256 | 350,079 | 448,022 | 1.29x [1.20, 1.37] | 0.72x | 0.91x [0.74, 1.12] |
+| json-64 | 344,491 | 442,023 | 1.28x [1.27, 1.29] | 0.77x | 0.58x [0.41, 0.82] |
+| async-64 | 333,827 | 427,290 | 1.30x [1.26, 1.33] | 0.76x | 0.59x [0.52, 0.66] |
+| churn-64 | 65,968 | 76,329 | 1.16x [1.14, 1.18] | 0.94x | 0.88x [0.67, 1.16] |
+| upload-32 | 78,446 | 155,497 | 1.98x [1.96, 2.00] | 0.49x | 0.62x [0.52, 0.73] |
+| large-64 | 81,235 | 88,240 | 1.09x [1.06, 1.12] | 0.92x | 0.72x [0.59, 0.87] |
+| huge-32 | 9,366 | 10,368 | 1.10x [1.06, 1.15] | 0.91x | 0.68x [0.42, 1.12] |
+| tls-16 | 238,639 | 233,666 | 0.93x [0.82, 1.05] | 1.12x | 0.88x [0.81, 0.96] |
+| tls-64 | 245,989 | 266,540 | 1.09x [1.06, 1.13] | 0.78x | 0.77x [0.70, 0.84] |
+| tls-large-32 | 32,748 | 29,424 | 0.90x [0.89, 0.92] | 0.98x | 1.02x [0.96, 1.07] |
+| compute-32 | 3,393 | 3,397 | 1.00x [1.00, 1.00] | 1.00x | 1.13x [1.09, 1.17] |
+| **Geometric mean** | | | **1.15x** | | |
+
+### .NET 10.0.16
+
+| Workload | Sockets, req/s | io_uring, req/s | Ratio [95% bounds] | CPU per request | p99 at equal load |
+|---|---:|---:|---:|---:|---:|
+| plaintext-16 | 338,561 | 278,367 | 0.80x [0.74, 0.85] | 1.28x | 5.48x [3.61, 8.32] |
+| plaintext-64 | 372,692 | 493,280 | 1.34x [1.29, 1.40] | 0.75x | 0.16x [0.03, 0.73] |
+| json-64 | 360,550 | 481,433 | 1.33x [1.31, 1.35] | 0.76x | 0.41x [0.29, 0.58] |
+| churn-64 | 61,087 | 67,786 | 1.11x [1.08, 1.13] | 0.94x | 1.15x [0.98, 1.36] |
+| upload-32 | 82,933 | 159,781 | 1.93x [1.91, 1.96] | 0.52x | 0.70x [0.64, 0.76] |
+| large-64 | 83,694 | 96,207 | 1.13x [1.07, 1.19] | 0.90x | 0.84x [0.01, 57.52] |
+| huge-32 | 9,394 | 10,449 | 1.11x [1.06, 1.17] | 0.91x | 0.67x [0.42, 1.07] |
+| tls-16 | 248,646 | 255,252 | 0.97x [0.84, 1.12] | 1.05x | 21.68x [9.45, 49.77] |
+| tls-64 | 268,571 | 322,029 | 1.22x [1.15, 1.30] | 0.82x | 0.76x [0.53, 1.11] |
+| tls-large-32 | 33,396 | 31,390 | 0.96x [0.93, 0.99] | 1.02x | 0.80x [0.52, 1.24] |
+| **Geometric mean** | | | **1.16x** | | |
+
+`plaintext-256`, `async-64` and `compute-32` were not measured with .NET 10 on four processors.
+
+* **16 connections:** SocketTransport is faster. With .NET 10 the latency under load is much worse as well, 14-44 ms instead of 3-4 ms for
+  plaintext and 50-250 ms instead of 4 ms with TLS; with .NET 11 it is a little better than with sockets. The cause and what helps are in
+  [KNOWN-ISSUES](docs/KNOWN-ISSUES.md#performance).
+* **Load generator:** with small requests it was at 80-98% of its four cores, and at 94-95% with `tls-large-32`. It may have held back the
+  faster one there.
+* **Longest waits** at 70% load, 20 s per run, a new server for each: 1 MB responses with .NET 11 11-38 ms (12 runs), sockets 9-28 ms (14
+  runs); 118 KB responses with .NET 10 10-66 ms (9 runs), sockets 17-165 ms (9 runs). One io_uring run of the table for .NET 10 had a 99th
+  percentile of 272 ms with large-64, the others 4 ms; it did not happen again in 18 more.
 
 ## Prerequisites
 

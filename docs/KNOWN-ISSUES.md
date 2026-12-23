@@ -66,6 +66,13 @@ probe showed it; otherwise it was established by independent source reviews.
   a Kestrel host that is Kestrel's pool, which releases idle blocks over time; without one (a factory created
   directly) the transport's own pool keeps its peak for the listener's lifetime. A quarantined listener keeps its pool.
 
+## Kestrel
+
+* **HTTP/2 responses that never finish** (.NET 10.0.16 and 11.0.1, probably all since .NET 7): when a client gives up on a large response, a
+  later one on the same connection may hang: `Response.Body.WriteAsync` never returns, and Kestrel logs "application never completed" for
+  the connection. This is dotnet/aspnetcore#53736 and happens with every transport; it was reproduced here with SocketTransport as well.
+  It is fixed in the branches for later versions of .NET 10 and 11. The soak test avoids it with a larger HTTP/2 window in the client.
+
 ## Formal models
 
 * `docs/LIFECYCLE.md` is modelled in `specs/tla` by `ConnectionLifecycle.tla` (one connection) and `AcceptDelivery.tla`
@@ -84,9 +91,14 @@ probe showed it; otherwise it was established by independent source reviews.
 ## Performance
 
 * **Few connections on several processors:** with 16 connections that send small requests as fast as they can, on 4 processors,
-  SocketTransport answers about a fifth more of them, and about 8% more with TLS. Every request passes from the ring's thread to the application's and back, and with
-  so few there is little to handle in batches. At the same request rate, the 99th percentile of the latency was 16% lower with
-  io_uring without TLS and 26% higher with it. On one processor, and with 64 connections or more, io_uring is ahead.
+  SocketTransport answers 15-25% more of them, and up to 7% more with TLS. Every request passes from the ring's thread to the application's
+  and back, and with so few there is little to handle in batches. On one processor, and with 32 connections or more, io_uring is ahead in
+  nearly every workload.
+* **The same with .NET 10 at high load:** at 70% of that rate, the 99th percentile of the latency was 14-44 ms without TLS and 50-250 ms
+  with it, 3-4 ms with SocketTransport. With .NET 11 it was the same as or better than with SocketTransport. Threads of .NET 10's ThreadPool
+  spin for a while when they run out of work, and the rings' threads have to wait for a processor. Setting the environment variable
+  `DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0` for the application brought it to 5 ms. Spreading the
+  connections over another ring made it worse, and another scheduling policy for the rings' threads changed nothing.
 * **Large responses at high load:** a ring sends on one thread, and that is work for a whole processor at about 20 Gbit/s. What exceeds
   512 KB per pass is therefore offered to ThreadPool threads, which send all responses with SocketTransport, unless there is only one
   processor. A ring that has nothing else to do takes back what no thread has begun, but only 512 KB at a time. Without either of the two,
