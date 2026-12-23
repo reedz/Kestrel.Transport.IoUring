@@ -29,14 +29,28 @@ public class DirectSendTests
             IoLoopIterationHook = hold.Wait,
         };
         listener.Bind(options.ListenBacklog);
-        // The ring may be faster than the ThreadPool every time, so some are sent at once; for the rest it is a race.
-        int offers = 0;
+        // The ring may be faster than the ThreadPool every time, so it waits for some of them; for the rest it is a race.
+        int offers = 0, ringThread = 0, sentByRingThread = 0, sentByOthers = 0;
         DirectSend.QueueForTests = item =>
         {
+            Volatile.Write(ref ringThread, Environment.CurrentManagedThreadId);
             if (++offers % 2 == 0)
-                item.Execute();
+            {
+                var other = new Thread(item.Execute);
+                other.Start();
+                other.Join();
+            }
             else
+            {
                 ThreadPool.UnsafeQueueUserWorkItem(item, preferLocal: false);
+            }
+        };
+        DirectSend.SendingForTests = () =>
+        {
+            if (Environment.CurrentManagedThreadId == Volatile.Read(ref ringThread))
+                Interlocked.Increment(ref sentByRingThread);
+            else
+                Interlocked.Increment(ref sentByOthers);
         };
         var clients = new List<Socket>();
         try
@@ -76,13 +90,18 @@ public class DirectSendTests
             }
 
             if (!ring.UsesSqPollThread)
+            {
                 listener.DirectSendsForTests.SentElsewhereForTests.Should().BeGreaterThan(0);
+                Volatile.Read(ref sentByOthers).Should().BeGreaterThan(0);
+            }
+            Volatile.Read(ref sentByRingThread).Should().Be(0);
             foreach (var server in servers)
                 await server.DisposeAsync().AsTask().WaitAsync(Short);
         }
         finally
         {
             DirectSend.QueueForTests = null;
+            DirectSend.SendingForTests = null;
             hold.Set();
             foreach (Socket client in clients)
                 client.Dispose();

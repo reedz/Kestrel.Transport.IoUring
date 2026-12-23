@@ -64,8 +64,8 @@ internal sealed class ListenerEventFdWakeState
         TaskCompletionSource<bool>? completion = Volatile.Read(ref _closeCompletion);
         if (completion is null)
         {
-            var createdCompletion = new TaskCompletionSource<bool>(
-                TaskCreationOptions.RunContinuationsAsynchronously);
+            // Disposal goes on in the thread that closes, so that nothing has to be queued, which can fail for lack of memory.
+            var createdCompletion = new TaskCompletionSource<bool>();
             completion = Interlocked.CompareExchange(
                 ref _closeCompletion,
                 createdCompletion,
