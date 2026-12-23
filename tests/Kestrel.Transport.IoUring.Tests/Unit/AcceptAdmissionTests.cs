@@ -110,8 +110,10 @@ public class AcceptAdmissionTests
             await Task.Delay(100);
             UnreadConnections().Should().Be(5);
 
+            // By remote address: the kernel may list a connection twice if others come and go while the file is read.
             int UnreadConnections() => File.ReadLines("/proc/net/tcp").Select(static line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-                .Count(row => row[1].EndsWith(local, StringComparison.Ordinal) && row[3] == "01" && !row[4].EndsWith(":00000000", StringComparison.Ordinal));
+                .Where(row => row[1].EndsWith(local, StringComparison.Ordinal) && row[3] == "01" && !row[4].EndsWith(":00000000", StringComparison.Ordinal))
+                .DistinctBy(static row => row[2]).Count();
 
             for (int i = 0; i < 6; i++)
                 await ExchangeAsync(listener, clients[i]);

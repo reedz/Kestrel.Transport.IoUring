@@ -10,6 +10,7 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Connections;
 
 namespace Kestrel.Transport.IoUring.Benchmarks;
 
@@ -23,7 +24,8 @@ namespace Kestrel.Transport.IoUring.Benchmarks;
 public static class Soak
 {
     private sealed record Stats(
-        int Connections, int Descriptors, int Threads, long WorkingSetMb, long HeapMb, long Requests, Dictionary<string, long> Transport)
+        int Connections, int Descriptors, int Threads, long WorkingSetMb, long HeapMb, long Requests, Dictionary<string, long> Transport,
+        string[] Open)
     {
         /// <summary>What the transport still holds, apart from the connection that asks, and what must not happen at all.</summary>
         public string? TransportResidue
@@ -65,6 +67,7 @@ public static class Soak
         int clients = int.Parse(Get("--clients", "24"));
         int restartEvery = int.Parse(Get("--restart-every", "10"));
         int port = int.Parse(Get("--port", "19000"));
+        int only = int.Parse(Get("--only", "-1")); // all clients of this one kind
         string host = Get("--host", "127.0.0.1");
         string? cpus = Get("--server-cpus", "") is { Length: > 0 } list ? list : null;
 
@@ -84,7 +87,7 @@ public static class Soak
                 s_stopping = false;
                 Array.Clear(s_checkedByKind);
                 using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(roundSeconds));
-                Task[] load = [.. Enumerable.Range(0, clients).Select(i => Task.Run(() => ClientAsync(i, round, host, port, stop.Token)))];
+                Task[] load = [.. Enumerable.Range(0, clients).Select(i => Task.Run(() => ClientAsync(i, only >= 0 ? only : i % 8, round, host, port, stop.Token)))];
                 if (restartEvery > 0 && round % restartEvery == 0)
                 {
                     // A rolling restart: requests may fail from here on, but the server has to stop, in time and without a complaint.
@@ -109,7 +112,7 @@ public static class Soak
                 await Task.WhenAll(load).WaitAsync(TimeSpan.FromSeconds(roundSeconds) + 2 * s_patience);
                 for (int kind = 0; kind < Kinds; kind++)
                 {
-                    if (s_checkedByKind[kind] == 0)
+                    if (s_checkedByKind[kind] == 0 && (only < 0 || only == kind))
                         Fail($"round {round}: no exchange of kind {kind} succeeded");
                 }
                 Stats stats = await SettleAsync(host, port, baseline);
@@ -210,6 +213,49 @@ public static class Soak
         }));
     }
 
+    // ── What the server's connections are doing ──
+
+    /// <summary>Knows nothing of the connection: that nobody refers to one that is stuck is how Kestrel notices it.</summary>
+    private sealed class Tracked(string id, EndPoint? endPoint) : IDisposable
+    {
+        private readonly long _started = Stopwatch.GetTimestamp();
+        internal string? Closed;
+        internal readonly ConcurrentDictionary<string, string> Requests = new();
+
+        internal string At => $"{Stopwatch.GetElapsedTime(_started).TotalSeconds:F3} s";
+
+        public override string ToString() =>
+            $"{id} at {endPoint}, open for {At}, transport closed after {Closed ?? "-"}: " +
+            string.Join("; ", Requests.OrderBy(static request => request.Key).Select(static request => $"{request.Key} {request.Value}"));
+
+        public void Dispose() => s_tracked.TryRemove(id, out _);
+    }
+
+    private static readonly ConcurrentDictionary<string, Tracked> s_tracked = new();
+
+    internal static IDisposable Track(ConnectionContext connection)
+    {
+        var tracked = new Tracked(connection.ConnectionId, connection.LocalEndPoint);
+        s_tracked[connection.ConnectionId] = tracked;
+        connection.ConnectionClosed.Register(static state => ((Tracked)state!).Closed = ((Tracked)state).At, tracked);
+        return tracked;
+    }
+
+    /// <summary>Records what a request is waiting for.</summary>
+    private static Action<string> TrackRequest(HttpContext context)
+    {
+        if (!s_tracked.TryGetValue(context.Connection.Id, out Tracked? tracked))
+            return static _ => { };
+        string id = context.TraceIdentifier, name = $"{context.Request.Protocol} {context.Request.Path}{context.Request.QueryString}";
+        context.Response.OnCompleted(() =>
+        {
+            tracked.Requests.TryRemove(id, out _);
+            return Task.CompletedTask;
+        });
+        context.RequestAborted.Register(() => tracked.Requests.AddOrUpdate(id, "", (_, stage) => stage + $" [aborted after {tracked.At}]"));
+        return stage => tracked.Requests[id] = $"{name}: {stage} since {tracked.At}";
+    }
+
     // ── After a round ──
 
     private static async Task<Stats> SettleAsync(string host, int port, Stats? baseline)
@@ -225,7 +271,7 @@ public static class Soak
                 return stats;
             if (Environment.TickCount64 > deadline)
             {
-                Fail($"30 s after the last client left: {stats.Connections - 1} connections and {stats.Descriptors} descriptors (reference: {baseline?.Descriptors}); {stats.TransportResidue}");
+                Fail($"30 s after the last client left: {stats.Connections - 1} connections and {stats.Descriptors} descriptors (reference: {baseline?.Descriptors}); {stats.TransportResidue}\n  {string.Join("\n  ", stats.Open)}");
                 return stats;
             }
             await Task.Delay(200);
@@ -234,10 +280,10 @@ public static class Soak
 
     // ── Clients ──
 
-    private static async Task ClientAsync(int index, int round, string host, int port, CancellationToken stop)
+    private static async Task ClientAsync(int index, int kind, int round, string host, int port, CancellationToken stop)
     {
         var random = new Random(HashCode.Combine(index, round));
-        Func<Random, string, int, CancellationToken, Task> play = (index % 8) switch
+        Func<Random, string, int, CancellationToken, Task> play = kind switch
         {
             0 or 1 => (r, h, p, ct) => HttpAsync(r, h, p, HttpVersion.Version11, tls: false, ct),
             2 => (r, h, p, ct) => HttpAsync(r, h, p + 1, HttpVersion.Version11, tls: true, ct),
@@ -251,8 +297,8 @@ public static class Soak
             try
             {
                 await play(random, host, port, stop);
-                if (index % 8 < Kinds)
-                    Interlocked.Increment(ref s_checkedByKind[index % 8]);
+                if (kind < Kinds)
+                    Interlocked.Increment(ref s_checkedByKind[kind]);
             }
             catch (Exception ex)
             {
@@ -270,6 +316,9 @@ public static class Soak
         {
             SslOptions = new SslClientAuthenticationOptions { RemoteCertificateValidationCallback = delegate { return true; } },
             EnableMultipleHttp2Connections = true,
+            // Larger than any response: with a smaller one Kestrel 10.0.16 and 11.0.1 sometimes never finish an HTTP/2 stream, on any
+            // transport (dotnet/aspnetcore#53736, fixed in later versions).
+            InitialHttp2StreamWindowSize = 16 * 1024 * 1024,
         };
         return new HttpClient(handler)
         {
@@ -479,7 +528,15 @@ public static class Soak
     internal static async Task HandleAsync(HttpContext context, Func<int> connections)
     {
         Interlocked.Increment(ref s_requests);
-        HttpResponse response = context.Response;
+        Action<string> at = TrackRequest(context);
+        at("started");
+        try { await HandleAsync(context, context.Response, connections, at); }
+        catch (Exception ex) { at($"failed with {ex.GetType().Name}"); throw; }
+        at("handled");
+    }
+
+    private static async Task HandleAsync(HttpContext context, HttpResponse response, Func<int> connections, Action<string> at)
+    {
         switch (context.Request.Path.Value)
         {
             case "/plaintext":
@@ -494,12 +551,14 @@ public static class Soak
                     int piece = Math.Min(size - sent, slow ? 1 + Random.Shared.Next(60_000) : 400_000);
                     byte[] bytes = ArrayPool<byte>.Shared.Rent(piece);
                     FillContent(bytes.AsSpan(0, piece), content, sent);
+                    at($"write at {sent} of {size}");
                     await response.Body.WriteAsync(bytes.AsMemory(0, piece));
                     // At once, so that memory the transport still sends from would show up as wrong bytes.
                     ArrayPool<byte>.Shared.Return(bytes);
                     sent += piece;
                     if (!slow)
                         continue;
+                    at($"flush at {sent} of {size}");
                     await response.Body.FlushAsync();
                     if (Random.Shared.Next(4) == 0)
                         await Task.Delay(1);
@@ -510,8 +569,10 @@ public static class Soak
                 {
                     var buffer = new byte[10_000];
                     int read;
+                    at("read");
                     while ((read = await context.Request.Body.ReadAsync(buffer, context.RequestAborted)) > 0)
                         hash.AppendData(buffer, 0, read);
+                    at("answer");
                     await response.WriteAsync(Convert.ToHexString(hash.GetHashAndReset()));
                 }
                 break;
@@ -521,11 +582,14 @@ public static class Soak
                     var buffer = new byte[4096];
                     while (true)
                     {
+                        at("receive");
                         WebSocketReceiveResult result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), context.RequestAborted);
                         if (result.MessageType == WebSocketMessageType.Close)
                             break;
+                        at("send");
                         await socket.SendAsync(buffer.AsMemory(0, result.Count), result.MessageType, result.EndOfMessage, context.RequestAborted);
                     }
+                    at("close");
                     await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None);
                 }
                 break;
@@ -541,7 +605,8 @@ public static class Soak
                         self.WorkingSet64 >> 20,
                         GC.GetTotalMemory(false) >> 20,
                         Volatile.Read(ref s_requests),
-                        new(s_transport))));
+                        new(s_transport),
+                        [.. s_tracked.Values.Select(static tracked => tracked.ToString()).Take(20)])));
                 }
                 break;
             default:

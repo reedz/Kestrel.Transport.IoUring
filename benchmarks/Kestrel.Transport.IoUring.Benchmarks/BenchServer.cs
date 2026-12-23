@@ -39,6 +39,7 @@ public static class BenchServer
                 options.ConfigureEndpointDefaults(listen => listen.Use(next => async connection =>
                 {
                     Interlocked.Increment(ref connections);
+                    using IDisposable tracked = Soak.Track(connection);
                     try { await next(connection); }
                     finally { Interlocked.Decrement(ref connections); }
                 }));
