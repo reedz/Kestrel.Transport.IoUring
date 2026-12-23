@@ -171,13 +171,13 @@ Compared with Kestrel's SocketTransport on the same runtime, on a 16-core AMD se
 | One processor, small requests | 1.6-1.8x |
 | One processor, small requests with TLS | 1.4-1.5x |
 | One processor, 64 KB uploads | 2.1-2.5x |
-| One processor, responses of 118 KB / 1 MB | 1.2x / 1.0-1.1x |
+| One processor, responses of 118 KB / 1 MB | 1.2x / 0.96x (.NET 11, within the noise), 1.1x (.NET 10) |
 | Four processors, 64 connections, small requests | 1.3x (with TLS 1.1-1.2x) |
 | Four processors, 64 KB uploads | 1.9-2.0x |
 | Four processors, responses of 118 KB / 1 MB | 1.1x (118 KB with TLS **0.90-0.96x**) |
 | Four processors, only 16 connections | **0.79-0.87x** (with TLS **0.93-0.97x**) |
 
-With few connections on several processors SocketTransport is faster, and with .NET 10 also has much lower latency at high load
+With few connections on several processors SocketTransport is faster without TLS, and with .NET 10 also has much lower latency at high load
 ([known issues](docs/KNOWN-ISSUES.md#performance)). [BENCHMARKS.md](BENCHMARKS.md) has every workload, the latencies and memory use, and how to run the
 comparison on your own hardware, which is worth more than any of this.
 

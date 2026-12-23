@@ -105,7 +105,7 @@ public class AcceptAdmissionTests
             Diagnostics.TransportMetrics.AcceptPausesForTests.Should().BeGreaterThan(pausesBefore);
 
             // What the others send stays in the kernel: nobody has decided to serve them yet.
-            string local = $"0100007F:{((IPEndPoint)listener.EndPoint).Port:X4}";
+            string local = $"{BitConverter.ToUInt32(IPAddress.Loopback.GetAddressBytes()):X8}:{((IPEndPoint)listener.EndPoint).Port:X4}";
             await Conformance.TransportHarness.WaitUntilAsync(() => UnreadConnections() == 5, "one connection is received from");
             await Task.Delay(100);
             UnreadConnections().Should().Be(5);

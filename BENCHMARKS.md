@@ -4,7 +4,7 @@ Kestrel with this transport ("io_uring") against Kestrel with its own SocketTran
 of both. The tool is in `benchmarks/`; how it works and how to run it is [below](#run).
 
 **In short:** on one processor io_uring answered 1.6-1.8x as many small requests and was ahead in nearly every other workload; for 1 MB
-responses with .NET 11 the result is unclear (0.96x [0.91, 1.01]). On four processors it was ahead with 32 connections or more (small
+responses with .NET 11 the result is unclear (0.96x [0.91, 1.01]). On four processors it was ahead in most workloads with 32 connections or more (small
 requests 1.3x, uploads 1.9-2.0x, large responses without TLS 1.1x), but **behind with large responses over TLS** (0.90-0.96x) **and with
 only 16 connections** (plaintext 0.79-0.87x; TLS 0.93-0.97x, within the noise).
 
@@ -105,11 +105,11 @@ Four cores for the server, four for the load generator, three rings (the default
 
 `plaintext-256`, `async-64` and `compute-32` were not measured with .NET 10 on four processors.
 
-* **16 connections:** SocketTransport is faster. With .NET 10 the latency under load is much worse as well: 16-27 ms instead of 3-4 ms for
+* **16 connections:** SocketTransport is faster without TLS; with TLS the difference is within the noise. With .NET 10 the latency under load is much worse as well: 16-27 ms instead of 3-4 ms for
   plaintext and 53-131 ms instead of 4-5 ms with TLS; with .NET 11 it is a little better than with sockets. The cause and what helps are in
   [KNOWN-ISSUES](docs/KNOWN-ISSUES.md#performance).
-* **Load generator:** with small requests it was at 80-98% of its four cores, and at 94-95% with `tls-large-32`. It may have held back the
-  faster one there.
+* **Load generator:** with small requests it was at 80-98% of its four cores, which may have held back the faster one. With `tls-large-32` it
+  was at up to 95% with SocketTransport and 87-93% with io_uring, so SocketTransport may be further ahead there than the table says.
 * **Memory:** the server's resident memory was higher with io_uring in every workload with four processors, by 2-15 MB in most and by 32 MB
   (105 instead of 72 MB) with plaintext-256 on .NET 11. With one processor the difference was between 6 MB less and 21 MB more.
 * **Longest waits** at 70% load, 20 s per run, a new server for each: 1 MB responses with .NET 11 11-38 ms (12 runs), sockets 9-28 ms (14
@@ -150,8 +150,8 @@ dotnet run -c Release -f net11.0 --project benchmarks/Kestrel.Transport.IoUring.
   what the slower one reached, with `wrk2`.
 * PASS needs every cell to be at least `not slower`, the lower bound of the geometric mean of all cells to be above 1 and, if measured, the
   upper bound of each latency ratio to be at most 1.10. By that measure four processors fail, and one processor passes with .NET 10. Any
-  failed sample (inconclusive if SocketTransport did not sustain the rate of a latency run) or request
-  error fails its cell. Exit codes: 0 pass, 2 fail, 3 inconclusive. Every sample, failed ones included, is appended to `--output`,
+  failed sample or request
+  error fails its cell; in a latency run of the baseline it makes the cell inconclusive. Exit codes: 0 pass, 2 fail, 3 inconclusive. Every sample, failed ones included, is appended to `--output`,
   which comparisons that run at the same time cannot share.
 * Warm-up matters: pinned to one CPU, a server needs 20-30 s under load to reach its steady speed, with TLS 30-45 s, because compiling
   competes with serving. Ratios taken before that were misleading. `--warmup` defaults to 30 s, and TLS gets half as much again.

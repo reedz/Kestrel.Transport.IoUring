@@ -68,11 +68,12 @@ probe showed it; otherwise it was established by independent source reviews.
 
 ## Kestrel
 
-* **HTTP/2 responses that never finish** (seen with .NET 11.0.1 and a preview of 11.0.2): after a client has given up on a large response,
-  `Response.Body.WriteAsync` sometimes never returns, and Kestrel logs "application never completed" for the connection. With clients that
-  do this all the time it took 90,000 to 1 million exchanges. It happens with SocketTransport as well, so it is not this transport. It
-  resembles dotnet/aspnetcore#53736, but 11.0.2 has the fix for that. With a window larger than the response in the client it did not
-  happen in 1.8 million exchanges, so the soak test does that (`--h2-window 65535` is the usual one).
+* **HTTP/2 responses that never finish** (seen with .NET 11.0.1 and a preview of 11.0.2): `Response.Body.WriteAsync` sometimes never
+  returns, and Kestrel logs "application never completed" for the connection. In every case that was recorded, the client gave up on the
+  response while its first write was waiting. With clients that do this all the time it took 90,000 to 1 million exchanges. It happens with
+  SocketTransport as well, so it is not specific to this transport; the cause is not known. It resembles dotnet/aspnetcore#53736, but the fix
+  for that, which 11.0.2 has, does not prevent it. With a window larger than the response in the client it did not happen in 1.8 million
+  exchanges, so the soak test does that (`--h2-window 65535` is the usual one).
 
 ## Formal models
 
@@ -92,10 +93,10 @@ probe showed it; otherwise it was established by independent source reviews.
 ## Performance
 
 * **Few connections on several processors:** with 16 connections that send small requests as fast as they can, on 4 processors,
-  SocketTransport answers 15-26% more of them, and 3-8% more with TLS. Every request passes from the ring's thread to the application's
+  SocketTransport answers 15-26% more of them, and 3-8% more with TLS, which is within the noise. Every request passes from the ring's thread to the application's
   and back, and with so few there is little to handle in batches. On one processor, and with 32 connections or more, io_uring is ahead in
-  nearly every workload. (Large responses with TLS on 4 processors: SocketTransport answers 4-11% more, but the load generator was at its
-  limit.)
+  nearly every workload. (Large responses with TLS on 4 processors: SocketTransport answers 4-11% more, perhaps more than
+  that, because the load generator was near its limit with it.)
 * **The same with .NET 10 at high load:** at 70% of that rate, the 99th percentile of the latency was 16-27 ms without TLS and 53-131 ms
   with it, 3-5 ms with SocketTransport. With .NET 11 it was the same as or better than with SocketTransport. Threads of .NET 10's ThreadPool
   spin for a while when they run out of work, and the rings' threads have to wait for a processor. With the environment variable
@@ -103,7 +104,7 @@ probe showed it; otherwise it was established by independent source reviews.
   Spreading the connections over another ring made it worse, and another scheduling policy for the rings' threads changed nothing.
 * **Large responses at high load:** a ring sends on one thread, and that is work for a whole processor at about 20 Gbit/s. What exceeds
   512 KB per pass is therefore offered to ThreadPool threads, which send all responses with SocketTransport, unless there is only one
-  processor. A ring that has nothing else to do takes back what no thread has begun, but stops after 512 KB (or one larger send) at a time. Without either of the two,
+  processor. A ring that has nothing else to do takes back what no thread has begun, but stops as soon as that is 512 KB or more. Without either of the two,
   a ring that fell behind needed up to half a second to catch up.
 * **4,000 connections on one ring, on the 2 vCPU VM:** about 1 run in 10 of 30 s had requests waiting over 2 s. The cause was never
   found. On a machine where server and load generator have their own cores it did not happen: 64 runs of the code of that time and 32 of

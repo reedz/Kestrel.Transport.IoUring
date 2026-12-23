@@ -48,7 +48,7 @@ public static class Soak
 
     private static readonly TimeSpan s_patience = TimeSpan.FromSeconds(60);
 
-    // Larger than any response over HTTP/2: with a smaller one Kestrel 11.0.1 sometimes never finishes a stream, on any transport (see
+    // Larger than any response over HTTP/2: with a smaller one Kestrel 11.0.1 sometimes never finishes a stream, with SocketTransport too (see
     // docs/KNOWN-ISSUES.md).
     private static int s_http2Window = 16 * 1024 * 1024;
     private static readonly ConcurrentQueue<string> s_failures = new();
@@ -251,7 +251,12 @@ public static class Soak
     {
         var tracked = new Tracked(connection.ConnectionId, connection.LocalEndPoint);
         connection.ConnectionClosed.Register(static state => ((Tracked)state!).Closed = ((Tracked)state).At, tracked);
-        s_tracked[connection.ConnectionId] = tracked;
+        try { s_tracked[connection.ConnectionId] = tracked; }
+        catch
+        {
+            tracked.Dispose();
+            throw;
+        }
         return tracked;
     }
 
