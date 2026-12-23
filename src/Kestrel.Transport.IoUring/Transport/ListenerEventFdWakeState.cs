@@ -48,7 +48,12 @@ internal sealed class ListenerEventFdWakeState
         {
             int state = Interlocked.Decrement(ref _state);
             if ((state & ClosingMask) != 0 && (state & WriterCountMask) == 0)
-                Volatile.Read(ref _writersDrained)!.TrySetResult(true);
+            {
+                // Whoever closes goes on in the ThreadPool, which can fail to start a thread after it has queued that. It is not the
+                // waker's problem.
+                try { Volatile.Read(ref _writersDrained)!.TrySetResult(true); }
+                catch (OutOfMemoryException) { }
+            }
         }
     }
 

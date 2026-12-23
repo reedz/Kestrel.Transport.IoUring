@@ -744,7 +744,11 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
                     }
 
                     _applicationBatches?.Flush();
-                    if (!didWork)
+                    if (didWork)
+                    {
+                        _directSends!.TakeBack(idle: false);
+                    }
+                    else
                     {
                         // Sending takes place in this call, and usually leaves completions behind. Were it part of the wait below, every
                         // application thread that flushes meanwhile would take the loop for parked and wake it for nothing.

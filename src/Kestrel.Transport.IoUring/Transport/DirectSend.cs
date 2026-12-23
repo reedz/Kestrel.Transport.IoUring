@@ -171,7 +171,10 @@ internal sealed unsafe class DirectSend(IoUringConnection connection, int socket
         {
             _result = -IoUringConstants.ENOMEM;
         }
-        sends.Scheduler.Finish(this);
+
+        // An exception would end the process. The result is reported before anything in here can fail.
+        try { sends.Scheduler.Finish(this); }
+        catch (Exception) { }
     }
 
     /// <summary>Ring's thread: the other one is done.</summary>

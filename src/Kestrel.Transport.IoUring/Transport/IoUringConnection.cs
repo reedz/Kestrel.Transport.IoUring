@@ -901,12 +901,17 @@ internal sealed class IoUringConnection : ConnectionContext, IValueTaskSource<in
     internal void CompleteSend(int result)
     {
         HasSendInFlight = false;
-        DisposeSendPin();
-
-        if (_waitingForSend)
+        try
         {
-            _waitingForSend = false;
-            _sendWait.SetResult(result);
+            DisposeSendPin();
+        }
+        finally
+        {
+            if (_waitingForSend)
+            {
+                _waitingForSend = false;
+                _sendWait.SetResult(result);
+            }
         }
     }
 
