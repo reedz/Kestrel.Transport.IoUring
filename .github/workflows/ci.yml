@@ -11,10 +11,12 @@ permissions:
 jobs:
   build-test-pack:
     runs-on: ubuntu-24.04
+    env:
+      TEST_REQUIRE_NATIVE_IOURING: 1
     strategy:
       fail-fast: false
       matrix:
-        framework: [net8.0, net9.0, net10.0]
+        framework: [net10.0, net11.0]
 
     steps:
       - uses: actions/checkout@v4
@@ -22,9 +24,8 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
-            8.0.x
-            9.0.x
             10.0.x
+            11.0.x
 
       - run: dotnet restore Kestrel.Transport.IoUring.slnx
 
@@ -36,13 +37,35 @@ jobs:
           --no-restore
           --verbosity minimal
 
-      - if: matrix.framework == 'net10.0'
+      - if: matrix.framework == 'net11.0'
         run: >-
           dotnet pack
           src/Kestrel.Transport.IoUring/Kestrel.Transport.IoUring.csproj
           --configuration Release
           --no-restore
           --output artifacts
+
+  # Weaker memory ordering, other system call numbers.
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    env:
+      TEST_REQUIRE_NATIVE_IOURING: 1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - run: uname -srm
+
+      - run: >-
+          dotnet test
+          tests/Kestrel.Transport.IoUring.Tests/Kestrel.Transport.IoUring.Tests.csproj
+          --framework net11.0
+          --configuration Release
+          --verbosity minimal
 
   socket-fallback:
     runs-on: ubuntu-24.04
@@ -54,11 +77,58 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
       - run: >-
           dotnet test
           tests/Kestrel.Transport.IoUring.Tests/Kestrel.Transport.IoUring.Tests.csproj
-          --framework net10.0
+          --framework net11.0
+          --configuration Release
+          --verbosity minimal
+
+  # Single-shot receive (the path kernels 5.10-5.19 take) on this kernel: every listener and host the tests build
+  # runs without the provided-buffer ring (TestTransport). A guard test fails the lane if io_uring is not native.
+  single-shot-receive:
+    runs-on: ubuntu-24.04
+    env:
+      TEST_IOURING_SINGLESHOT: 1
+      TEST_REQUIRE_NATIVE_IOURING: 1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - run: >-
+          dotnet test
+          tests/Kestrel.Transport.IoUring.Tests/Kestrel.Transport.IoUring.Tests.csproj
+          --framework net11.0
+          --configuration Release
+          --verbosity minimal
+
+  # Optional kernel features on every ring the tests build. A guard test fails the lane if the kernel dropped the feature.
+  ring-features:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ring: [plain, files, sqpoll, directsend]
+    env:
+      TEST_IOURING_RING: ${{ matrix.ring }}
+      TEST_REQUIRE_NATIVE_IOURING: 1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - run: >-
+          dotnet test
+          tests/Kestrel.Transport.IoUring.Tests/Kestrel.Transport.IoUring.Tests.csproj
+          --framework net11.0
           --configuration Release
           --verbosity minimal

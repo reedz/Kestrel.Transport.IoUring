@@ -132,29 +132,23 @@ public class ConnectionCorrectnessTests
         options.EffectiveRingSize.Should().Be(256);
     }
 
-    // --- Fix #4: UnsafeInlineScheduling option ---
-
-    [Fact]
-    public void UnsafeInlineScheduling_DefaultsToTrue()
+    [Theory]
+    [InlineData(1, 16384, 1)]
+    [InlineData(2, 16384, 2)]
+    [InlineData(4, 16384, 3)]
+    [InlineData(8, 16384, 6)]
+    [InlineData(64, 16384, 16)]
+    [InlineData(64, 2, 2)]
+    public void AutomaticThreadCount_IsThreeRingsForFourProcessors_WithinLimits(int processors, int maxConnections, int expected)
     {
-        var options = new IoUringTransportOptions();
-        options.UnsafeInlineScheduling.Should().BeTrue(
-            "inline scheduling should default to true for maximum performance");
-    }
-
-    [Fact]
-    public void UnsafeInlineScheduling_CanBeDisabled()
-    {
-        var options = new IoUringTransportOptions { UnsafeInlineScheduling = false };
-        options.UnsafeInlineScheduling.Should().BeFalse(
-            "users should be able to disable inline scheduling for safety");
+        IoUringTransportOptions.GetAutomaticThreadCount(processors, maxConnections).Should().Be(expected);
     }
 
     [Theory]
     [InlineData(0, 1024, 1, 256)]
     [InlineData(1, 1024, 1, 256)]
     [InlineData(256, 0, 1, 256)]
-    [InlineData(256, 1024, 0, 256)]
+    [InlineData(256, 1024, -1, 256)]
     [InlineData(256, 4, 5, 256)]
     [InlineData(3, 1024, 1, 256)]
     [InlineData(65536, 1024, 1, 256)]
@@ -186,7 +180,6 @@ public class ConnectionCorrectnessTests
             MaxConnections = 11,
             ListenBacklog = 123,
             AcceptQueueCapacity = 45,
-            LogPoolStatsInterval = 6,
             ReceiveBufferSize = 4096,
             ThreadCount = 3,
             EnableSqPoll = true,
@@ -200,13 +193,14 @@ public class ConnectionCorrectnessTests
             UnsafeInlineScheduling = false,
         };
 
-        var worker = IoUringMultiListener.CreateWorkerOptions(options, maxConnections: 4);
+        var worker = IoUringMultiListener.CreateWorkerOptions(options, connectionShare: 4);
 
         worker.RingSize.Should().Be(options.RingSize);
-        worker.MaxConnections.Should().Be(4);
+        worker.MaxConnections.Should().Be(options.MaxConnections,
+            "admission is shared, so every worker can hold the whole limit");
+        worker.BufferRingConnectionShare.Should().Be(4);
         worker.ListenBacklog.Should().Be(options.ListenBacklog);
         worker.AcceptQueueCapacity.Should().Be(options.AcceptQueueCapacity);
-        worker.LogPoolStatsInterval.Should().Be(options.LogPoolStatsInterval);
         worker.ReceiveBufferSize.Should().Be(options.ReceiveBufferSize);
         worker.ThreadCount.Should().Be(1);
         worker.EnableSqPoll.Should().Be(options.EnableSqPoll);
@@ -221,14 +215,14 @@ public class ConnectionCorrectnessTests
     }
 
     [Fact]
-    public void MultiListener_DistributesExactConnectionCapacity()
+    public void MultiListener_SplitsTheBufferSizingShareExactly()
     {
-        int[] capacities = Enumerable.Range(0, 3)
-            .Select(i => IoUringMultiListener.GetWorkerMaxConnections(11, 3, i))
+        int[] shares = Enumerable.Range(0, 3)
+            .Select(i => IoUringMultiListener.GetWorkerConnectionShare(11, 3, i))
             .ToArray();
 
-        capacities.Should().Equal(4, 4, 3);
-        capacities.Sum().Should().Be(11);
+        shares.Should().Equal(4, 4, 3);
+        shares.Sum().Should().Be(11);
     }
 
 }

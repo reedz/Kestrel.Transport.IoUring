@@ -5,72 +5,109 @@ using System.Threading;
 namespace Kestrel.Transport.IoUring.Transport;
 
 /// <summary>
-/// A <see cref="PipeScheduler"/> that schedules work on the IO loop thread.
-/// When the application writes to the output pipe and flushes, the pipe's reader
-/// continuation is enqueued here and executed on the IO loop thread — not the ThreadPool.
-/// This matches the architecture of Kestrel's socket transport IOQueue.
+/// Runs work on the ring's thread: a pipe schedules the transport's side here, for example the send loop when the application
+/// flushes. That matches the IOQueue of Kestrel's socket transport.
+/// <para>
+/// Only a parked loop has to be woken. The loop announces that it is about to wait (<see cref="TryPark"/>) and then looks at the queue
+/// once more; a producer enqueues and then looks at the announcement. With a full fence between the two steps on both sides, at
+/// least one of them sees the other.
+/// </para>
 /// </summary>
-internal sealed class IoUringPipeScheduler : PipeScheduler
+internal sealed class IoUringPipeScheduler(Action wakeIoLoop) : PipeScheduler
 {
-    private readonly ConcurrentQueue<Work> _queue = new();
-    private readonly Action _wakeIoLoop;
-    // 0 = no signal pending, 1 = eventfd write already issued and not yet drained.
-    private int _signalPending;
-
+    private readonly ConcurrentQueue<(Action<object?> Callback, object? State)> _queue = new();
+    private DirectSend? _finishedSends; // linked, because finishing one must not fail for lack of memory
+    private int _parked; // 1 while the loop waits and nobody has woken it yet
     private int _ioThreadId;
 
-    /// <summary>Marks the calling thread as the IO loop thread; calls to Schedule from this
-    /// thread will enqueue work but will NOT write the eventfd (the outer loop drains inline).</summary>
+    /// <summary>The calling thread is the loop. What it schedules itself needs no wake-up.</summary>
     public void MarkIoThread() => Volatile.Write(ref _ioThreadId, Environment.CurrentManagedThreadId);
 
-    /// <summary>Last drain count — diagnostic only, exposed to logs.</summary>
-    public int LastDrainedCount;
+    /// <summary>How many items the last drain ran.</summary>
+    public int LastDrainedCount { get; private set; }
 
-    /// <summary>True if the queue has work waiting and we have NOT signalled yet (IO thread can avoid parking).</summary>
-    public bool HasWork => !_queue.IsEmpty;
-
-    private readonly struct Work
-    {
-        public readonly Action<object?> Callback;
-        public readonly object? State;
-
-        public Work(Action<object?> callback, object? state)
-        {
-            Callback = callback;
-            State = state;
-        }
-    }
-
-    public IoUringPipeScheduler(Action wakeIoLoop)
-    {
-        _wakeIoLoop = wakeIoLoop;
-    }
+    /// <summary>True if the queue has work.</summary>
+    public bool HasWork => !_queue.IsEmpty || Volatile.Read(ref _finishedSends) != null;
 
     public override void Schedule(Action<object?> action, object? state)
     {
-        _queue.Enqueue(new Work(action, state));
+        _queue.Enqueue((action, state));
+        WakeParkedLoop();
+    }
 
-        if (Environment.CurrentManagedThreadId == Volatile.Read(ref _ioThreadId))
-            return;
+    /// <summary>Any thread: the loop sees the result of <paramref name="send"/> when it drains the next time.</summary>
+    public void Finish(DirectSend send)
+    {
+        Link(send);
+        WakeParkedLoop();
+    }
 
-        // Strict CAS coalesce. Only one off-loop producer wins the race
-        // to write the eventfd between drains.
-        if (Interlocked.Exchange(ref _signalPending, 1) == 0)
+    private void Link(DirectSend send)
+    {
+        DirectSend? first = Volatile.Read(ref _finishedSends);
+        while (true)
         {
-            _wakeIoLoop();
+            send.NextFinished = first;
+            DirectSend? seen = Interlocked.CompareExchange(ref _finishedSends, send, first);
+            if (seen == first)
+                return;
+            first = seen;
         }
     }
 
-    /// <summary>
-    /// Drains all queued work items. Called by the IO loop on each iteration.
-    /// </summary>
+    private void WakeParkedLoop()
+    {
+        if (Environment.CurrentManagedThreadId == Volatile.Read(ref _ioThreadId))
+            return;
+
+        Interlocked.MemoryBarrier();
+        if (Volatile.Read(ref _parked) != 0 && Interlocked.Exchange(ref _parked, 0) != 0)
+            wakeIoLoop();
+    }
+
+    /// <summary>Loop thread, before it waits in the kernel. False: there is work, so it must not wait.</summary>
+    public bool TryPark()
+    {
+        Interlocked.Exchange(ref _parked, 1);
+        if (!HasWork)
+            return true;
+
+        Unpark();
+        return false;
+    }
+
+    /// <summary>Loop thread, when it runs again. What is scheduled from now on is seen before it waits the next time.</summary>
+    public void Unpark() => Volatile.Write(ref _parked, 0);
+
+    // The loop has completions to handle and commands to follow in between, even if work keeps coming.
+    private const int MaxDrained = 1024;
+
+    /// <summary>Loop thread: runs what is queued, but not without end. The loop does not wait while there is more.</summary>
     public void DrainWorkItems()
     {
-        // Clear BEFORE draining so any producer enqueuing during/after the drain
-        // still races to publish a wake (correctness: we never miss a signal).
-        Volatile.Write(ref _signalPending, 0);
         int drained = 0;
-        while (_queue.TryDequeue(out var work))
+        LastDrainedCount = 0;
+        for (DirectSend? send = Interlocked.Exchange(ref _finishedSends, null); send != null; drained++)
+        {
+            DirectSend? next = send.NextFinished;
+            send.NextFinished = null; // or a connection that stays would keep others that have ended
+            try
+            {
+                send.Complete();
+            }
+            catch
+            {
+                // The others must not be forgotten.
+                for (send = next; send != null; send = next)
+                {
+                    next = send.NextFinished;
+                    Link(send);
+                }
+                throw;
+            }
+            send = next;
+        }
+        for (int i = 0; i < MaxDrained && _queue.TryDequeue(out var work); i++)
         {
             work.Callback(work.State);
             drained++;
