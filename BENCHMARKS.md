@@ -162,8 +162,35 @@ HTTP/2 was measured with `h2load`, GET only.
 Sockets / io_uring, medians of 4 pairs (3 for `upload` and for the last two). Lost: 0.25% of the packets in each direction, with netem and without
 segmentation offload at the load generator.
 
-* **At these rates the latency is about the same or lower.** The differences that are certain: chat-2000 with a round trip of 20 ms, 99th percentile
-  0.70x [0.62, 0.80], and with .NET 10 at 10,000/s 0.73x [0.63, 0.85]. The server used 0.1-0.2 of its 4 cores at 1,000 requests per second.
+### When the server does not have the processors for itself
+
+Three runs each, with a machine of the same type as the server and a load generator with 8 cores (F8as_v6); too few for small differences. "Limit" is the
+CPU quota of a control group, as a container has it.
+
+Two other processes compete for the four processors without a pause. As many requests as possible, means; the p99 values (medians) belong to different rates:
+
+| Workload | Sockets | io_uring | Ratio [95% bounds] |
+|---|---:|---:|---:|
+| chat-64 | 70,995/s, p99 6.2 ms | 63,503/s, p99 5.1 ms | **0.89x** [0.89, 0.90] |
+| JSON over TLS, 64 connections | 129,262/s, p99 5.7 ms | 130,033/s, p99 3.5 ms | 1.01x (within the noise) |
+| tls-16 | 81,893/s, p99 0.9 ms | 78,335/s, p99 1.8 ms | 0.96x [0.89, 1.03] |
+
+At a given rate, lowest to highest of the three runs:
+
+| Limit | Workload, requests per second asked for | Sockets | io_uring |
+|---|---|---:|---:|
+| 2.8 processors, 3 rings | chat-2000, 10,000/s | p99 11.9-18.2 ms, 0.57-0.76 cores | p99 9.1-12.2 ms, 0.54-0.77 cores |
+| | chat-64, 50,000/s | p99 2.7 ms, 2.29-2.32 cores | p99 2.9 ms, 2.42-2.44 cores |
+| | tls-16, 60,000/s | p99 2.5-2.6 ms, 2.29-2.33 cores | p99 2.6-2.9 ms, 2.43-2.44 cores |
+| 1 processor, 1 ring, after 45 s of warm-up | chat-2000, 6,000/s | p99 15.6-22.7 ms, 0.33-0.37 cores | p99 5.4-21.0 ms, 0.33-0.37 cores |
+| 1 processor, 1 ring, after 7 s | chat-2000, 10,000/s | p99 95-119 ms, 0.89-0.93 cores | p99 38-344 ms, 0.91-0.95 cores |
+
+In the last row both used nearly all the processor time they were allowed to. The 344 ms occurred in one of the three runs.
+
+### What this shows
+
+* **With thousands of connections and at the same number of requests per second most latencies were similar or lower;** many comparisons are
+  inconclusive. The differences whose bounds exclude equality: chat-2000 with a round trip of 20 ms, 99th percentile 0.70x [0.62, 0.80], and with .NET 10 at 10,000/s 0.73x [0.63, 0.85]. The server used 0.1-0.2 of its 4 cores at 1,000 requests per second.
 * **Few, very busy connections are the weak side**, over a network too: `chat-64` and HTTP/2 with 64 connections. At 70% of the rate the slower
   one reached, the 99th percentile of `chat-64` was equal; that of HTTP/2 at 179,000/s was 3.0 instead of 2.3 ms (1.30x [1.07, 1.59]).
 * **Memory:** 550 MB with both for 10,000 connections with TLS. With responses of 10 KB and with uploads io_uring needed more: 200 instead of 139 MB
@@ -172,8 +199,14 @@ segmentation offload at the load generator.
   overflowed: they have 512 places by default (`Backlog`, `ListenBacklog`), and Linux repeats what does not fit after a second or more.
 * **Not usable:** 10 KB responses with the simulated round trip. Without segmentation offload the 99th percentile was 422 ms with both even without
   any delay or loss, so this measures the simulation.
-* Zero-copy sends were tried in a prototype and not adopted: 9% more CPU per response of 118 KB, and with TLS a 99th percentile of 33 instead
-  of 2.4 ms.
+* **Tried and not adopted:**
+  * Zero-copy sends: 9% more CPU per response of 118 KB, and with TLS a 99th percentile of 33 instead of 2.4 ms.
+  * ThreadPool workers that send themselves instead of handing over to the ring: `chat-64` 0.91x, HTTP/2 0.87x of the requests before (two pairs).
+  * A worker that runs out of work yields once if its ring is about to run: with 64 busy HTTP/1.1 connections over TLS, .NET 11 and no other
+    processes 25-28% more requests (`chat-64` 1.09x of sockets); no clear gain with 2,000 connections or HTTP/2. But `tls-16` needed 10-21% more CPU per
+    request and next to other processes reached 12-14% fewer requests per second, and at full load with small JSON over TLS an unrelated ThreadPool item
+    waited 2 ms instead of 0.4 ms (99th percentile). Several variants with thresholds were tried. The most balanced one avoided most of that, but reached only
+    0.94x [0.92, 0.97] of sockets with `chat-64`, with three constants tuned on this machine.
 
 ## Prerequisites
 

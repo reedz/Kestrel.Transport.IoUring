@@ -100,7 +100,8 @@ probe showed it; otherwise it was established by independent source reviews.
 * **The same over a network, and with HTTP/2:** 64 connections with TLS and JSON of 1.5 KB reached 0.84x of SocketTransport's requests per second,
   HTTP/2 with 64 connections and 10 streams each 0.94x, with the same CPU time per request; with 500 HTTP/2 connections io_uring was ahead (1.06x).
   The processors are not busy all the time there (3.3 and 3.7 of 4 cores, 3.8 and 4.0 with SocketTransport), while the rings' threads wait to run.
-  Giving them the normal scheduling policy made it worse (three times as many context switches), and more or fewer rings did not help. At 64% of
+  Giving them the normal scheduling policy made it worse (three times as many context switches), and more or fewer rings did not help. Letting
+  workers yield to the rings gained 25-28% with 64 HTTP/1.1 connections over TLS, nothing with HTTP/2, and at the expense of others ([BENCHMARKS.md](../BENCHMARKS.md), "Tried and not adopted"). At 64% of
   the maximum rate the 99th percentile with HTTP/2 was still 30% higher (3.0 instead of 2.3 ms).
 * **The same with .NET 10 at high load:** at 70% of that rate, the 99th percentile of the latency was 16-27 ms without TLS and 53-131 ms
   with it, 3-5 ms with SocketTransport. With .NET 11 it was the same as or better than with SocketTransport. Threads of .NET 10's ThreadPool
