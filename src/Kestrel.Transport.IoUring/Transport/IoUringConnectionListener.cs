@@ -665,7 +665,7 @@ internal sealed class IoUringConnectionListener : IConnectionListener, IMultiLis
         _pipeScheduler!.MarkIoThread();
         if (_applicationBatches != null)
         {
-            _applicationBatches.AttachLoop(_pipeScheduler);
+            _applicationBatches.AttachLoop();
             // An application that writes a response in pieces wakes this thread with the first one. If that interrupted the
             // application, each piece would be sent by itself, at twice the cost for a large response over TLS.
             Libc.TryStopPreemptingOnWakeUp();

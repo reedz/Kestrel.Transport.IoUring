@@ -17,8 +17,7 @@ internal sealed class IoUringPipeScheduler(Action wakeIoLoop) : PipeScheduler
 {
     private readonly ConcurrentQueue<(Action<object?> Callback, object? State)> _queue = new();
     private DirectSend? _finishedSends; // linked, because finishing one must not fail for lack of memory
-    private const int Running = 0, Parked = 1, Woken = 2; // Parked: it waits and nobody has woken it yet
-    private int _loopState;
+    private int _parked; // 1 while the loop waits and nobody has woken it yet
     private int _ioThreadId;
 
     /// <summary>The calling thread is the loop. What it schedules itself needs no wake-up.</summary>
@@ -62,17 +61,14 @@ internal sealed class IoUringPipeScheduler(Action wakeIoLoop) : PipeScheduler
             return;
 
         Interlocked.MemoryBarrier();
-        if (Volatile.Read(ref _loopState) == Parked && Interlocked.CompareExchange(ref _loopState, Woken, Parked) == Parked)
+        if (Volatile.Read(ref _parked) != 0 && Interlocked.Exchange(ref _parked, 0) != 0)
             wakeIoLoop();
     }
-
-    /// <summary>Any thread: somebody has woken the loop, and it has not run since. Only a hint, it can be over at any moment.</summary>
-    public bool IsLoopAboutToRun => Volatile.Read(ref _loopState) == Woken;
 
     /// <summary>Loop thread, before it waits in the kernel. False: there is work, so it must not wait.</summary>
     public bool TryPark()
     {
-        Interlocked.Exchange(ref _loopState, Parked);
+        Interlocked.Exchange(ref _parked, 1);
         if (!HasWork)
             return true;
 
@@ -81,7 +77,7 @@ internal sealed class IoUringPipeScheduler(Action wakeIoLoop) : PipeScheduler
     }
 
     /// <summary>Loop thread, when it runs again. What is scheduled from now on is seen before it waits the next time.</summary>
-    public void Unpark() => Volatile.Write(ref _loopState, Running);
+    public void Unpark() => Volatile.Write(ref _parked, 0);
 
     // The loop has completions to handle and commands to follow in between, even if work keeps coming.
     private const int MaxDrained = 1024;
