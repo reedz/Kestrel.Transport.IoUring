@@ -1,7 +1,7 @@
 # Kestrel.Transport.IoUring
 
 [![NuGet](https://img.shields.io/nuget/v/Kestrel.Transport.IoUring.svg)](https://www.nuget.org/packages/Kestrel.Transport.IoUring)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/reedz/Kestrel.Transport.IoUring/blob/main/LICENSE)
 
 A Linux `io_uring` transport for ASP.NET Core Kestrel. It is registered as an
 `IConnectionListenerFactory` and falls back to Kestrel's `SocketTransport` when
@@ -14,7 +14,7 @@ A Linux `io_uring` transport for ASP.NET Core Kestrel. It is registered as an
 - Connection pipes on Kestrel's memory pool, as the socket transport uses; responses are sent straight from its pinned blocks.
 - Application work handed to the ThreadPool in batches, one wake-up for many requests.
 - The connection behaviour of Kestrel's socket transport: resets, half-closed connections, aborts and backpressure look the same to
-  the application ([docs/LIFECYCLE.md](docs/LIFECYCLE.md)), and the same tests run against both.
+  the application ([docs/LIFECYCLE.md](https://github.com/reedz/Kestrel.Transport.IoUring/blob/main/docs/LIFECYCLE.md)), and the same tests run against both.
 - Optional registered file descriptors (`EnableRegisteredFiles`).
 - Generation-tagged connection slots that reject stale completions.
 - One IO thread per ring, and as many rings as the machine calls for (per-ring `SO_REUSEPORT` sockets by default, or one shared,
@@ -177,6 +177,9 @@ Compared with Kestrel's SocketTransport on the same runtime, on a 16-core AMD se
 | Four processors, responses of 118 KB / 1 MB | 1.1x (118 KB with TLS **0.90-0.96x**) |
 | Four processors, only 16 connections | **0.79-0.87x** (with TLS **0.93-0.97x**) |
 
+How far io_uring is ahead depends on the machine and on how much the application does. On a virtual machine with one core for server and load generator together,
+one processor (hyper-thread) each, it was 1.3x for small JSON with TLS and 1.2x for JSON of 1.5 KB with TLS.
+
 Between two machines, .NET 11, the server with four processors:
 
 | | Requests per second |
@@ -187,13 +190,13 @@ Between two machines, .NET 11, the server with four processors:
 | HTTP/2, 500 connections / 64 connections | 1.06x / **0.94x** |
 
 With few connections on several processors SocketTransport is faster without TLS, and with .NET 10 also has much lower latency at high load
-([known issues](docs/KNOWN-ISSUES.md#performance)). [BENCHMARKS.md](BENCHMARKS.md) has every workload, the latencies and memory use, and how to run the
+([known issues](https://github.com/reedz/Kestrel.Transport.IoUring/blob/main/docs/KNOWN-ISSUES.md#performance)). [BENCHMARKS.md](https://github.com/reedz/Kestrel.Transport.IoUring/blob/main/BENCHMARKS.md) has every workload, the latencies and memory use, and how to run the
 comparison on your own hardware, which is worth more than any of this.
 
 ## More documentation
 
-- [docs/DOTNET11.md](docs/DOTNET11.md): evidence that stock .NET 11 has no io_uring socket transport.
-- [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md): review findings that are not fixed.
+- [docs/DOTNET11.md](https://github.com/reedz/Kestrel.Transport.IoUring/blob/main/docs/DOTNET11.md): evidence that stock .NET 11 has no io_uring socket transport.
+- [docs/KNOWN-ISSUES.md](https://github.com/reedz/Kestrel.Transport.IoUring/blob/main/docs/KNOWN-ISSUES.md): review findings that are not fixed.
 
 ## License
 

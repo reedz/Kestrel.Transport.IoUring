@@ -117,6 +117,20 @@ Four cores for the server, four for the load generator, three rings (the default
   runs); 118 KB responses with .NET 10 10-66 ms (9 runs), sockets 17-165 ms (9 runs). One io_uring run of the table for .NET 10 had a 99th
   percentile of 272 ms with large-64, the others 4 ms; it did not happen again in 18 more, 9 each on two sets of cores.
 
+## One processor on a small virtual machine
+
+2 vCPUs that are the two hyper-threads of one core (AMD EPYC 9V74), one for the server and one for the load generator, loopback, .NET 11.0.1, commit a01d001.
+Five pairs in alternation. Another program used up to 0.7 of a processor during the first round and a part of the second; the last three
+rounds were undisturbed.
+
+| Workload, all with TLS | Sockets, req/s | io_uring, req/s | Ratio, all pairs [95% bounds] | Ratio, last three pairs | CPU per request |
+|---|---:|---:|---:|---:|---:|
+| Small JSON, 64 connections | 47,197 | 62,724 | 1.30x [1.23, 1.37] | 1.32-1.34x | 0.76x |
+| `chat`, 64 connections | 29,296 | 35,968 | 1.14x [1.02, 1.27] | 1.23x | 0.81x |
+| `chat`, 1,000 connections | 22,599 | 27,724 | 1.22x [1.21, 1.23] | 1.21-1.24x | 0.82x |
+
+`chat` is described below.
+
 ## Over a network, with thousands of connections
 
 Two Azure machines in the same proximity group, connected with accelerated networking (mlx5): the server F4as_v6 (4 cores, 3 rings), the load
